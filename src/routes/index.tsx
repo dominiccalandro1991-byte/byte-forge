@@ -9,6 +9,7 @@ import {
   Zap,
   ArrowRight,
   Cpu,
+  Gift,
 } from "lucide-react";
 import { ENGINES, TOKEN_PACKS } from "@/lib/engines";
 
@@ -51,26 +52,24 @@ const ACCENT_CLASSES = {
 
 function Landing() {
   return (
-    <div className="min-h-screen bg-background bg-grid">
+    <div className="min-h-[100dvh] overflow-x-hidden bg-background bg-grid pb-[env(safe-area-inset-bottom)]">
       {/* Nav */}
       <header className="sticky top-0 z-50 border-b border-border/60 bg-background/70 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
-          <div className="flex items-center gap-2">
-            <Cpu className="h-6 w-6 text-neon" />
-            <span className="font-display text-lg font-bold tracking-tight">
-              EngineCore
-            </span>
-          </div>
-          <div className="flex items-center gap-3">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4">
+          <Link to="/" className="flex min-h-[44px] items-center gap-2">
+            <Cpu className="h-6 w-6 shrink-0 text-neon" />
+            <span className="font-display text-lg font-bold tracking-tight">EngineCore</span>
+          </Link>
+          <div className="flex items-center gap-2 sm:gap-3">
             <Link
               to="/auth"
-              className="text-sm text-muted-foreground transition-colors hover:text-foreground"
+              className="inline-flex min-h-[44px] items-center px-3 text-sm text-muted-foreground transition-colors hover:text-foreground"
             >
               Sign in
             </Link>
             <Link
               to="/auth"
-              className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground transition-transform hover:scale-105 glow-primary"
+              className="inline-flex min-h-[44px] items-center rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground transition-transform hover:scale-105 glow-primary"
             >
               Launch Console
             </Link>
@@ -79,7 +78,7 @@ function Landing() {
       </header>
 
       {/* Hero */}
-      <section className="relative mx-auto max-w-6xl px-6 pb-24 pt-24 text-center">
+      <section className="relative mx-auto max-w-6xl px-4 pb-20 pt-16 text-center sm:px-6 sm:pb-24 sm:pt-24">
         <div
           className="pointer-events-none absolute inset-0 -z-10"
           style={{
@@ -91,25 +90,25 @@ function Landing() {
           <Zap className="h-3.5 w-3.5" />
           25 engines. Independent workflows.
         </div>
-        <h1 className="font-display mx-auto max-w-3xl text-5xl font-bold leading-[1.05] tracking-tight md:text-7xl">
-          Fire any engine.{" "}
-          <span className="text-neon text-glow">Pay per spark.</span>
+        <h1 className="font-display mx-auto max-w-3xl text-4xl font-bold leading-[1.05] tracking-tight sm:text-5xl md:text-7xl">
+          Fire any engine. <span className="text-neon text-glow">Pay per spark.</span>
         </h1>
-        <p className="mx-auto mt-6 max-w-xl text-lg text-muted-foreground">
-          A marketplace of specialized AI engines — each one tuned to do a
-          single thing brilliantly. Buy tokens, spend them on exactly the
-          engine you need, nothing else.
+        <p className="mx-auto mt-6 max-w-xl text-base text-muted-foreground sm:text-lg">
+          A marketplace of specialized diagnostic engines — each one tuned to do a single thing
+          brilliantly. New operators start with{" "}
+          <span className="font-semibold text-foreground">40 Free Spark Tokens</span>.
         </p>
-        <div className="mt-10 flex flex-wrap items-center justify-center gap-4">
+        <div className="mt-8 flex flex-wrap items-center justify-center gap-4">
           <Link
             to="/auth"
-            className="inline-flex items-center gap-2 rounded-xl bg-primary px-8 py-4 text-base font-bold text-primary-foreground transition-transform hover:scale-105 glow-primary"
+            className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-primary px-7 py-3.5 text-base font-bold text-primary-foreground transition-transform hover:scale-105 glow-primary"
           >
-            Start firing <ArrowRight className="h-4 w-4" />
+            <Gift className="h-4 w-4" />
+            Claim 40 Free Tokens <ArrowRight className="h-4 w-4" />
           </Link>
           <a
             href="#engines"
-            className="rounded-xl border border-border px-8 py-4 text-base font-medium text-foreground transition-colors hover:bg-secondary"
+            className="inline-flex min-h-[48px] items-center rounded-xl border border-border px-7 py-3.5 text-base font-medium text-foreground transition-colors hover:bg-secondary"
           >
             Meet the engines
           </a>
@@ -117,57 +116,53 @@ function Landing() {
       </section>
 
       {/* Engine grid */}
-      <section id="engines" className="mx-auto max-w-6xl px-6 pb-24">
+      <section id="engines" className="mx-auto max-w-6xl px-4 pb-20 sm:px-6 sm:pb-24">
         <h2 className="font-display mb-2 text-center text-3xl font-bold tracking-tight">
           The Engine Room
         </h2>
-        <p className="mb-12 text-center text-muted-foreground">
-          Each engine is a specialist. Each run costs a fixed number of tokens.
+        <p className="mb-10 text-center text-muted-foreground">
+          Inspect any engine publicly. Sign in when you are ready to run and persist results.
         </p>
         <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
           {ENGINES.map((engine) => {
-            const Icon = ICONS[engine.icon as keyof typeof ICONS];
+            const Icon = ICONS[engine.icon as keyof typeof ICONS] ?? Sparkles;
             return (
-              <div
+              <Link
                 key={engine.id}
-                className={`group rounded-2xl border bg-card p-6 transition-all hover:-translate-y-1 ${ACCENT_CLASSES[engine.accent]}`}
+                to="/engines/$engineId"
+                params={{ engineId: engine.id }}
+                className={`group block rounded-2xl border bg-card p-6 transition-all hover:-translate-y-1 ${ACCENT_CLASSES[engine.accent]}`}
               >
-                <div className="mb-4 flex items-center justify-between">
-                  <Icon className="h-8 w-8" />
+                <div className="mb-4 flex items-center justify-between gap-2">
+                  <Icon className="h-8 w-8 shrink-0" />
                   <span className="rounded-full border border-border px-3 py-1 text-xs font-semibold text-muted-foreground">
-                    {engine.tokenCost}{" "}
-                    {engine.tokenCost === 1 ? "token" : "tokens"}/run
+                    {engine.tokenCost} {engine.tokenCost === 1 ? "token" : "tokens"}/run
                   </span>
                 </div>
-                <h3 className="font-display text-xl font-bold text-foreground">
-                  {engine.name}
-                </h3>
+                <h3 className="font-display text-xl font-bold text-foreground">{engine.name}</h3>
                 <p className="mt-1 text-sm font-medium">{engine.tagline}</p>
                 <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
                   {engine.description}
                 </p>
-              </div>
+              </Link>
             );
           })}
         </div>
       </section>
 
       {/* Token packs */}
-      <section className="mx-auto max-w-6xl px-6 pb-24">
-        <h2 className="font-display mb-2 text-center text-3xl font-bold tracking-tight">
-          Fuel Up
-        </h2>
-        <p className="mb-12 text-center text-muted-foreground">
+      <section className="mx-auto max-w-6xl px-4 pb-20 sm:px-6 sm:pb-24">
+        <h2 className="font-display mb-2 text-center text-3xl font-bold tracking-tight">Fuel Up</h2>
+        <p className="mb-10 text-center text-muted-foreground">
           Tokens never expire. Spend them on any engine, any time.
         </p>
         <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
           {TOKEN_PACKS.map((pack) => (
-            <div
+            <Link
               key={pack.id}
-              className={`rounded-2xl border p-6 text-center ${
-                pack.featured
-                  ? "border-neon/50 bg-neon/5 glow-primary"
-                  : "border-border bg-card"
+              to="/tokens"
+              className={`block rounded-2xl border p-6 text-center transition-transform hover:-translate-y-1 ${
+                pack.featured ? "border-neon/50 bg-neon/5 glow-primary" : "border-border bg-card"
               }`}
             >
               {pack.featured && (
@@ -179,16 +174,10 @@ function Landing() {
               <p className="font-display mt-2 text-4xl font-bold text-neon">
                 {pack.tokens.toLocaleString()}
               </p>
-              <p className="text-xs uppercase tracking-widest text-muted-foreground">
-                tokens
-              </p>
-              <p className="mt-4 text-2xl font-semibold">
-                ${(pack.priceCents / 100).toFixed(0)}
-              </p>
-              <p className="mt-1 text-sm text-muted-foreground">
-                {pack.tagline}
-              </p>
-            </div>
+              <p className="text-xs uppercase tracking-widest text-muted-foreground">tokens</p>
+              <p className="mt-4 text-2xl font-semibold">${(pack.priceCents / 100).toFixed(0)}</p>
+              <p className="mt-1 text-sm text-muted-foreground">{pack.tagline}</p>
+            </Link>
           ))}
         </div>
       </section>

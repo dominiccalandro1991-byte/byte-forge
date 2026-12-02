@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { diffLines } from "diff";
+import { Clock, DollarSign } from "lucide-react";
 import {
   LineChart,
   Line,
@@ -61,6 +62,8 @@ export function ResultView({
       : null;
   const indexed = engineId === "heuristic-indexer";
   const series = result.series;
+  const valueSaved = result.valueSaved;
+
   return (
     <div className="min-w-0 space-y-4">
       <p
@@ -69,6 +72,31 @@ export function ResultView({
       >
         {result.summary}
       </p>
+
+      {valueSaved && (
+        <div
+          data-testid="value-saved-badge"
+          className="rounded-xl border border-volt/30 bg-volt/5 px-4 py-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono text-[11px] uppercase tracking-wider text-volt">
+              Operational Value Report
+            </span>
+            <div className="flex flex-wrap items-center gap-3 text-xs font-semibold">
+              <span className="inline-flex items-center gap-1.5 text-foreground">
+                <Clock className="h-3.5 w-3.5 text-volt" />
+                {valueSaved.manualHoursSaved.toFixed(2)} manual hrs saved
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-neon">
+                <DollarSign className="h-3.5 w-3.5" />${valueSaved.apiDollarsSaved.toFixed(2)} API
+                saved
+              </span>
+            </div>
+          </div>
+          <p className="mt-1 text-xs text-muted-foreground">{valueSaved.methodology}</p>
+        </div>
+      )}
+
       {series && (
         <div
           className="h-64 w-full min-w-0"

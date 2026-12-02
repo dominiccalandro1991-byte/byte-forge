@@ -2,82 +2,127 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { ENGINE_MAP, TOKEN_PACKS } from "./engines";
-
-const AI_PROMPTS: Record<string, string> = {
-  "codegen-orchestrator":
-    "You are CodeGen Orchestrator. Return production-grade, commented code for the request. One short explanation line, then a single fenced code block.",
-  "refactoring-engine":
-    "You are an autonomous refactoring engine. Refactor the user's code for clarity, safety and performance without changing behavior. Return ONLY the refactored code, no fences, no commentary.",
-};
-
-type Ctx = { supabase: any; userId: string };
-
-async function spend(ctx: Ctx, engineId: string, cost: number) {
-  const { data, error } = await ctx.supabase.rpc("spend_tokens", {
-    _user_id: ctx.userId,
-    _amount: cost,
-    _engine_id: engineId,
-  });
-  if (error) {
-    if (error.message.includes("insufficient_tokens")) throw new Error("INSUFFICIENT_TOKENS");
-    throw new Error(error.message);
-  }
-  return data as number;
-}
-
-async function refund(ctx: Ctx, name: string, cost: number) {
-  await ctx.supabase.rpc("grant_tokens", {
-    _user_id: ctx.userId,
-    _amount: cost,
-    _kind: "refund",
-    _note: `Refund: ${name} run failed`,
-  });
-}
-
-async function record(ctx: Ctx, engineId: string, input: string, result: unknown, cost: number) {
-  const encoded = JSON.stringify(result);
-  if (encoded.length > 200000)
-    throw new Error("Result exceeds the storage limit. Reduce the input and try again.");
-  const { error } = await ctx.supabase.from("engine_runs").insert({
-    user_id: ctx.userId,
-    engine_id: engineId,
-    prompt: input,
-    result: encoded,
-    tokens_spent: cost,
-  });
-  if (error) throw new Error("The result could not be saved.");
-}
+import { estimateValueSaved, type EngineResult } from "./engine-compute";
 
 export const getAccountOverview = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
+    const server = await import("./byte-forge.server");
+    const { previewSandbox } = await import("./preview-sandbox");
+
+    // Ensure starter Spark grant is idempotently claimed on first console visit
+    await server.claimUserStarterGrant(context);
+
+    if (context.isSyntheticDemo || !context.supabase) {
+      const uid = context.userId;
+      const userRuns = previewSandbox.runs.filter((r) => r.user_id === uid);
+      const totalManualHoursSaved = Number(
+        userRuns.reduce((sum, r) => sum + Number(r.manual_hours_saved || 0), 0).toFixed(2),
+      );
+      const totalApiDollarsSaved = Number(
+        userRuns.reduce((sum, r) => sum + Number(r.api_dollars_saved || 0), 0).toFixed(2),
+      );
+      const profile = previewSandbox.profiles.get(uid);
+      const scheduledRuns = [...previewSandbox.scheduledRuns.values()]
+        .filter((s) => s.user_id === uid)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+      return {
+        isSyntheticDemo: true,
+        balance: previewSandbox.balances.get(uid) ?? 0,
+        starterGrantClaimed: Boolean(profile?.starter_grant_claimed),
+        starterGrantTokens: profile?.starter_grant_tokens ?? 0,
+        transactions: previewSandbox.ledger.filter((t) => t.user_id === uid).slice(0, 20),
+        runs: userRuns.slice(0, 15).map((r) => ({
+          id: r.id,
+          engine_id: r.engine_id,
+          prompt: r.prompt,
+          tokens_spent: r.tokens_spent,
+          manual_hours_saved: r.manual_hours_saved,
+          api_dollars_saved: r.api_dollars_saved,
+          created_at: r.created_at,
+        })),
+        orders: previewSandbox.orders.filter((o) => o.user_id === uid).slice(0, 10),
+        scheduledRuns,
+        savings: {
+          totalManualHoursSaved,
+          totalApiDollarsSaved,
+          totalRuns: userRuns.length,
+        },
+      };
+    }
+
     const { supabase, userId } = context;
-    const [balanceRes, txRes, runsRes, ordersRes] = await Promise.all([
-      supabase.from("token_balances").select("balance").eq("user_id", userId).maybeSingle(),
-      supabase
-        .from("token_transactions")
-        .select("id, amount, kind, engine_id, note, created_at")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false })
-        .limit(20),
-      supabase
-        .from("engine_runs")
-        .select("id, engine_id, prompt, tokens_spent, created_at")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false })
-        .limit(10),
-      supabase
-        .from("orders")
-        .select("id, pack_id, tokens, amount_cents, status, created_at")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false })
-        .limit(10),
-    ]);
+    const [profileRes, balanceRes, txRes, runsRes, allSavingsRes, ordersRes, scheduledRes] =
+      await Promise.all([
+        supabase
+          .from("profiles")
+          .select("starter_grant_claimed, starter_grant_tokens")
+          .eq("user_id", userId)
+          .maybeSingle(),
+        supabase.from("token_balances").select("balance").eq("user_id", userId).maybeSingle(),
+        supabase
+          .from("token_ledger")
+          .select("id, amount, kind, engine_id, note, created_at")
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false })
+          .limit(20),
+        supabase
+          .from("engine_runs")
+          .select(
+            "id, engine_id, prompt, tokens_spent, manual_hours_saved, api_dollars_saved, created_at",
+          )
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false })
+          .limit(15),
+        supabase
+          .from("engine_runs")
+          .select("manual_hours_saved, api_dollars_saved")
+          .eq("user_id", userId),
+        supabase
+          .from("orders")
+          .select("id, pack_id, tokens, amount_cents, status, created_at")
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false })
+          .limit(10),
+        supabase
+          .from("scheduled_runs")
+          .select(
+            "id, engine_id, frequency, prompt, params, enabled, last_run_at, last_status, last_error, next_run_at, created_at",
+          )
+          .eq("user_id", userId)
+          .order("created_at", { ascending: false }),
+      ]);
+
+    const savingsRows = allSavingsRes.data ?? [];
+    const totalManualHoursSaved = Number(
+      savingsRows.reduce((sum, r) => sum + Number(r.manual_hours_saved || 0), 0).toFixed(2),
+    );
+    const totalApiDollarsSaved = Number(
+      savingsRows.reduce((sum, r) => sum + Number(r.api_dollars_saved || 0), 0).toFixed(2),
+    );
+
     return {
+      isSyntheticDemo: false,
       balance: balanceRes.data?.balance ?? 0,
+      starterGrantClaimed: Boolean(profileRes.data?.starter_grant_claimed),
+      starterGrantTokens: profileRes.data?.starter_grant_tokens ?? 0,
       transactions: txRes.data ?? [],
       runs: runsRes.data ?? [],
       orders: ordersRes.data ?? [],
+      scheduledRuns: (scheduledRes.data ?? []).map((s) => ({
+        ...s,
+        frequency: (s.frequency === "weekly" ? "weekly" : "daily") as "daily" | "weekly",
+        params:
+          s.params && typeof s.params === "object" && !Array.isArray(s.params)
+            ? (s.params as Record<string, string>)
+            : {},
+      })),
+      savings: {
+        totalManualHoursSaved,
+        totalApiDollarsSaved,
+        totalRuns: savingsRows.length,
+      },
     };
   });
 
@@ -85,10 +130,32 @@ export const getEngineHistory = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d) => z.object({ engineId: z.string() }).parse(d))
   .handler(async ({ context, data }) => {
+    const server = await import("./byte-forge.server");
+    const { previewSandbox } = await import("./preview-sandbox");
+    await server.claimUserStarterGrant(context);
+
+    if (context.isSyntheticDemo || !context.supabase) {
+      return {
+        isSyntheticDemo: true,
+        runs: previewSandbox.runs
+          .filter((r) => r.user_id === context.userId && r.engine_id === data.engineId)
+          .slice(0, 10)
+          .map((r) => ({
+            id: r.id,
+            prompt: r.prompt,
+            result: r.result,
+            manual_hours_saved: r.manual_hours_saved,
+            api_dollars_saved: r.api_dollars_saved,
+            created_at: r.created_at,
+          })),
+        balance: previewSandbox.balances.get(context.userId) ?? 0,
+      };
+    }
+
     const [runs, bal] = await Promise.all([
       context.supabase
         .from("engine_runs")
-        .select("id, prompt, result, created_at")
+        .select("id, prompt, result, manual_hours_saved, api_dollars_saved, created_at")
         .eq("user_id", context.userId)
         .eq("engine_id", data.engineId)
         .order("created_at", { ascending: false })
@@ -99,7 +166,11 @@ export const getEngineHistory = createServerFn({ method: "POST" })
         .eq("user_id", context.userId)
         .maybeSingle(),
     ]);
-    return { runs: runs.data ?? [], balance: bal.data?.balance ?? 0 };
+    return {
+      isSyntheticDemo: false,
+      runs: runs.data ?? [],
+      balance: bal.data?.balance ?? 0,
+    };
   });
 
 /** Charge and save a run whose computation happened in the user's browser. */
@@ -111,145 +182,195 @@ export const recordClientRun = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     const engine = ENGINE_MAP.get(data.engineId);
     if (!engine || engine.mode !== "client") throw new Error("Unknown engine");
-    const balance = await spend(context, engine.id, engine.tokenCost);
+
+    const server = await import("./byte-forge.server");
+    const balance = await server.spendUserTokens(context, engine.id, engine.tokenCost);
+
+    const parsedResult = (data.result ?? {
+      status: "info",
+      summary: "Completed",
+      output: {},
+    }) as EngineResult;
+    const valueSaved =
+      parsedResult.valueSaved ?? estimateValueSaved(engine.id, data.input, parsedResult);
+    const enriched: EngineResult = { ...parsedResult, valueSaved };
+
     try {
-      await record(context, engine.id, data.input, data.result, engine.tokenCost);
+      await server.recordEngineRunRow(context, {
+        engineId: engine.id,
+        input: data.input,
+        result: enriched,
+        cost: engine.tokenCost,
+      });
     } catch (error) {
-      await refund(context, engine.name, engine.tokenCost);
+      await server.refundUserTokens(context, engine.name, engine.tokenCost);
       throw error;
     }
-    return { balance };
+    return { balance, valueSaved };
   });
 
-async function sha256(text: string) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-/** Server / AI engines: computation runs here. */
+/** Server / AI engines: computation runs on the server. */
 export const runEngine = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d) =>
     z.object({ engineId: z.string(), prompt: z.string().min(1).max(100000) }).parse(d),
   )
   .handler(async ({ context, data }) => {
-    const engine = ENGINE_MAP.get(data.engineId);
-    if (!engine || (engine.mode !== "server" && engine.mode !== "ai"))
-      throw new Error("Unknown engine");
-    const balance = await spend(context, engine.id, engine.tokenCost);
-    let result: { status: string; summary: string; output: any };
-    try {
-      if (engine.id === "prior-art-validator") {
-        const hash = await sha256(data.prompt);
-        const { data: prev } = await context.supabase
-          .from("engine_runs")
-          .select("result, created_at")
-          .eq("user_id", context.userId)
-          .eq("engine_id", engine.id);
-        const matches = (prev ?? []).filter((r: any) => {
-          try {
-            return JSON.parse(r.result).output.sha256 === hash;
-          } catch {
-            return false;
-          }
-        });
-        result = {
-          status: matches.length ? "fail" : "pass",
-          summary: matches.length
-            ? `Match: identical to ${matches.length} stored baseline(s).`
-            : `No match among ${(prev ?? []).length} stored baselines. Stored as new baseline.`,
-          output: {
-            sha256: hash,
-            bytes: new TextEncoder().encode(data.prompt).length,
-            matchedAt: matches.map((m: any) => m.created_at),
-          },
-        };
-      } else if (engine.id === "edge-latency-matrix") {
-        const urls = data.prompt.split(/\s+/).filter(Boolean).slice(0, 10);
-        const rows = [];
-        for (const u of urls) {
-          try {
-            new URL(u);
-          } catch {
-            rows.push({ url: u, error: "invalid URL" });
-            continue;
-          }
-          const times: number[] = [];
-          let status = 0;
-          for (let i = 0; i < 3; i++) {
-            const t = Date.now();
-            try {
-              const res = await fetch(u, { method: "GET", redirect: "follow" });
-              status = res.status;
-              await res.body?.cancel();
-            } catch {
-              status = -1;
-            }
-            times.push(Date.now() - t);
-          }
-          rows.push({
-            url: u,
-            status,
-            minMs: Math.min(...times),
-            avgMs: Math.round(times.reduce((a, b) => a + b, 0) / 3),
-            maxMs: Math.max(...times),
-          });
-        }
-        result = {
-          status: "info",
-          summary: `Probed ${rows.length} URL(s), 3 requests each.`,
-          output: rows,
-        };
-      } else {
-        const { generateResponse } = await import("@lovable.dev/ai-gateway");
-        const res = await generateResponse({
-          model: "openai/gpt-6-astra",
-          instructions: AI_PROMPTS[engine.id] ?? null,
-          input: data.prompt,
-        });
-        const text = ((res as any).output ?? [])
-          .flatMap((o: any) => (o.type === "message" ? o.content : []))
-          .filter((c: any) => c.type === "output_text")
-          .map((c: any) => c.text)
-          .join("");
-        result = { status: "info", summary: "Generated by AI.", output: { text } };
-      }
-      await record(context, engine.id, data.prompt, result, engine.tokenCost);
-    } catch (err) {
-      await refund(context, engine.name, engine.tokenCost);
-      throw err;
-    }
-    return {
-      result: JSON.parse(JSON.stringify(result)) as {
-        status: string;
-        summary: string;
-        output: Record<string, string>;
-      },
-      balance,
-    };
+    const server = await import("./byte-forge.server");
+    return server.executeServerOrAiEngine(context, data.engineId, data.prompt);
   });
 
-export const purchasePack = createServerFn({ method: "POST" })
+/** Create a recurring scheduled diagnostic run on /dashboard */
+export const createScheduledRun = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((data) => z.object({ packId: z.string() }).parse(data))
+  .inputValidator((d) =>
+    z
+      .object({
+        engineId: z.string(),
+        frequency: z.enum(["daily", "weekly"]),
+        prompt: z.string().max(50000).default(""),
+        params: z.record(z.string(), z.string()).default({}),
+      })
+      .parse(d),
+  )
   .handler(async ({ context, data }) => {
-    const { supabase, userId } = context;
-    const pack = TOKEN_PACKS.find((p) => p.id === data.packId);
-    if (!pack) throw new Error("Unknown token pack");
-    const { error: orderError } = await supabase.from("orders").insert({
-      user_id: userId,
-      pack_id: pack.id,
-      tokens: pack.tokens,
-      amount_cents: pack.priceCents,
-      status: "completed",
+    const engine = ENGINE_MAP.get(data.engineId);
+    if (!engine) throw new Error("Unknown engine");
+    if (engine.mode === "connection") {
+      throw new Error(
+        engine.connectionNote ?? "This engine requires an external integration before scheduling.",
+      );
+    }
+    if (engine.textInput && !data.prompt.trim()) {
+      throw new Error("Provide diagnostic input for scheduled runs of this engine.");
+    }
+
+    const sanitizedPrompt =
+      engine.id === "keyharbor" || engine.id === "scopeshield"
+        ? "[Sensitive input omitted]"
+        : data.prompt;
+
+    if (context.isSyntheticDemo || !context.supabase) {
+      const { previewSandbox } = await import("./preview-sandbox");
+      const row = previewSandbox.createScheduledRun(
+        context.userId,
+        engine.id,
+        data.frequency,
+        sanitizedPrompt,
+        data.params,
+      );
+      return { schedule: row };
+    }
+
+    const { computeNextRunAt } = await import("./preview-sandbox");
+    const nextRunAt = computeNextRunAt(data.frequency);
+    const { data: inserted, error } = await context.supabase
+      .from("scheduled_runs")
+      .insert({
+        user_id: context.userId,
+        engine_id: engine.id,
+        frequency: data.frequency,
+        prompt: sanitizedPrompt,
+        params: data.params,
+        enabled: true,
+        last_status: "pending",
+        next_run_at: nextRunAt,
+      })
+      .select(
+        "id, engine_id, frequency, prompt, params, enabled, last_run_at, last_status, last_error, next_run_at, created_at",
+      )
+      .single();
+
+    if (error) throw new Error(error.message);
+    return { schedule: inserted };
+  });
+
+export const toggleScheduledRun = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d) => z.object({ id: z.string(), enabled: z.boolean() }).parse(d))
+  .handler(async ({ context, data }) => {
+    if (context.isSyntheticDemo || !context.supabase) {
+      const { previewSandbox } = await import("./preview-sandbox");
+      const item = previewSandbox.scheduledRuns.get(data.id);
+      if (!item || item.user_id !== context.userId) throw new Error("Schedule not found");
+      item.enabled = data.enabled;
+      item.updated_at = new Date().toISOString();
+      return { ok: true };
+    }
+
+    const { error } = await context.supabase
+      .from("scheduled_runs")
+      .update({ enabled: data.enabled, updated_at: new Date().toISOString() })
+      .eq("id", data.id)
+      .eq("user_id", context.userId);
+    if (error) throw new Error(error.message);
+    return { ok: true };
+  });
+
+export const deleteScheduledRun = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d) => z.object({ id: z.string() }).parse(d))
+  .handler(async ({ context, data }) => {
+    if (context.isSyntheticDemo || !context.supabase) {
+      const { previewSandbox } = await import("./preview-sandbox");
+      const item = previewSandbox.scheduledRuns.get(data.id);
+      if (!item || item.user_id !== context.userId) throw new Error("Schedule not found");
+      previewSandbox.scheduledRuns.delete(data.id);
+      return { ok: true };
+    }
+
+    const { error } = await context.supabase
+      .from("scheduled_runs")
+      .delete()
+      .eq("id", data.id)
+      .eq("user_id", context.userId);
+    if (error) throw new Error(error.message);
+    return { ok: true };
+  });
+
+export const triggerScheduledRunNow = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator((d) => z.object({ id: z.string() }).parse(d))
+  .handler(async ({ context, data }) => {
+    const server = await import("./byte-forge.server");
+    if (context.isSyntheticDemo || !context.supabase) {
+      const { previewSandbox } = await import("./preview-sandbox");
+      const item = previewSandbox.scheduledRuns.get(data.id);
+      if (!item || item.user_id !== context.userId) throw new Error("Schedule not found");
+      return server.executeScheduledRunRecord(context, item);
+    }
+
+    const { data: row, error } = await context.supabase
+      .from("scheduled_runs")
+      .select("id, user_id, engine_id, frequency, prompt, params")
+      .eq("id", data.id)
+      .eq("user_id", context.userId)
+      .single();
+    if (error || !row) throw new Error("Schedule not found");
+
+    const freq = row.frequency === "weekly" ? "weekly" : "daily";
+    const params =
+      row.params && typeof row.params === "object" && !Array.isArray(row.params)
+        ? (row.params as Record<string, string>)
+        : {};
+    return server.executeScheduledRunRecord(context, {
+      id: row.id,
+      user_id: row.user_id,
+      engine_id: row.engine_id,
+      frequency: freq,
+      prompt: row.prompt,
+      params,
     });
-    if (orderError) throw new Error(orderError.message);
-    const { data: newBalance, error: grantError } = await supabase.rpc("grant_tokens", {
-      _user_id: userId,
-      _amount: pack.tokens,
-      _kind: "purchase",
-      _note: `${pack.name} pack (${pack.tokens} tokens)`,
-    });
-    if (grantError) throw new Error(grantError.message);
-    return { balance: newBalance as number, tokens: pack.tokens };
+  });
+
+/** Preview/server token pack verification helper (Stripe checkout is triggered via /api/stripe/checkout) */
+export const getTokenPacksInfo = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth])
+  .handler(async () => {
+    return {
+      packs: TOKEN_PACKS,
+      stripeConfigured: Boolean(
+        process.env["STRIPE_SECRET_KEY"] && process.env["STRIPE_WEBHOOK_SECRET"],
+      ),
+    };
   });

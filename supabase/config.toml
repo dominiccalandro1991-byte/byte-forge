@@ -1,1 +1,2 @@
-project_id = "mztmanqffhnocoyijgua"
+# Replace with your fresh Supabase project ID before running supabase CLI commands
+project_id = ""

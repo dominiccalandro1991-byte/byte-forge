@@ -1,20 +1,28 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
-import { useQuery } from "@tanstack/react-query";
-import { Cpu, Coins, Loader2, ArrowLeft, Zap, Check } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Cpu, Coins, Loader2, ArrowLeft, Zap, Check, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
 import { TOKEN_PACKS } from "@/lib/engines";
-import { getAccountOverview, purchasePack } from "@/lib/engines.functions";
+import { getAccountOverview } from "@/lib/engines.functions";
 import { useAuth } from "@/hooks/use-auth";
+import { getSupabaseClientOrNull } from "@/integrations/supabase/client";
+import { getPreviewSession } from "@/lib/preview-auth-memory";
 
 export const Route = createFileRoute("/tokens")({
   head: () => ({
     meta: [
       { title: "Buy Tokens — EngineCore" },
-      { name: "description", content: "Fuel up: buy token packs to fire any EngineCore engine." },
+      {
+        name: "description",
+        content: "Fuel up: buy Spark, Surge, Storm, or Supernova token packs via Stripe Checkout.",
+      },
       { property: "og:title", content: "Buy Tokens — EngineCore" },
-      { property: "og:description", content: "Fuel up: buy token packs to fire any EngineCore engine." },
+      {
+        property: "og:description",
+        content: "Fuel up: buy Spark, Surge, Storm, or Supernova token packs via Stripe Checkout.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary" },
     ],
@@ -24,13 +32,15 @@ export const Route = createFileRoute("/tokens")({
 
 function TokensPage() {
   const navigate = useNavigate();
-  const { session, loading } = useAuth();
+  const queryClient = useQueryClient();
+  const { session, loading, isPreviewMode } = useAuth();
   const fetchOverview = useServerFn(getAccountOverview);
-  const purchase = useServerFn(purchasePack);
   const [busyPack, setBusyPack] = useState<string | null>(null);
+  const [checkoutBanner, setCheckoutBanner] = useState<"success" | "canceled" | null>(null);
+  const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
 
   const { data, refetch } = useQuery({
-    queryKey: ["overview"],
+    queryKey: ["overview", session?.user.id],
     queryFn: () => fetchOverview(),
     enabled: !!session,
   });
@@ -39,12 +49,66 @@ function TokensPage() {
     if (!loading && !session) navigate({ to: "/auth" });
   }, [loading, session, navigate]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const status = new URLSearchParams(window.location.search).get("checkout");
+    if (status === "success" || status === "canceled") {
+      setCheckoutBanner(status);
+      if (status === "success") {
+        refetch();
+      }
+    }
+  }, [refetch]);
+
+  async function getAccessToken(): Promise<string | null> {
+    if (isPreviewMode) {
+      return getPreviewSession()?.access_token ?? null;
+    }
+    const client = getSupabaseClientOrNull();
+    if (!client) return null;
+    const { data: sessionData } = await client.auth.getSession();
+    return sessionData.session?.access_token ?? null;
+  }
+
   async function handleBuy(packId: string) {
     setBusyPack(packId);
+    setCheckoutUrl(null);
     try {
-      const res = await purchase({ data: { packId } });
-      toast.success(`${res.tokens.toLocaleString()} tokens added to your balance.`);
-      refetch();
+      const token = await getAccessToken();
+      if (!token) throw new Error("Sign in required to purchase tokens.");
+
+      const res = await fetch("/api/stripe/checkout", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ packId }),
+      });
+      const payload = (await res.json()) as {
+        mode?: string;
+        url?: string;
+        tokens?: number;
+        error?: string;
+        isSyntheticDemo?: boolean;
+      };
+
+      if (!res.ok) {
+        throw new Error(payload.error ?? "Checkout initialization failed");
+      }
+
+      if (payload.mode === "stripe" && payload.url) {
+        setCheckoutUrl(payload.url);
+        window.location.assign(payload.url);
+        return;
+      }
+
+      if (payload.mode === "preview_demo" && payload.tokens) {
+        toast.success(
+          `Preview Mode: ${payload.tokens.toLocaleString()} tokens added (no real charge).`,
+        );
+        await Promise.all([refetch(), queryClient.invalidateQueries({ queryKey: ["overview"] })]);
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Purchase failed");
     } finally {
@@ -54,19 +118,19 @@ function TokensPage() {
 
   if (loading || !session) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background">
+      <div className="flex min-h-[100dvh] items-center justify-center bg-background">
         <Cpu className="h-8 w-8 animate-pulse text-neon" />
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-background bg-grid">
+    <div className="min-h-[100dvh] overflow-x-hidden bg-background bg-grid pb-[env(safe-area-inset-bottom)]">
       <header className="sticky top-0 z-50 border-b border-border/60 bg-background/70 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-4">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 px-4 py-3 sm:px-6 sm:py-4">
           <Link
             to="/dashboard"
-            className="flex items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground"
+            className="flex min-h-[44px] items-center gap-2 text-sm text-muted-foreground transition-colors hover:text-foreground"
           >
             <ArrowLeft className="h-4 w-4" /> Console
           </Link>
@@ -74,29 +138,55 @@ function TokensPage() {
             <Cpu className="h-5 w-5 text-neon" />
             <span className="font-display font-bold">Fuel Depot</span>
           </div>
-          <div className="flex items-center gap-2 rounded-lg border border-neon/40 bg-neon/10 px-3 py-1.5 text-sm font-bold text-neon">
+          <div className="flex min-h-[44px] items-center gap-2 rounded-lg border border-neon/40 bg-neon/10 px-3 py-1.5 text-sm font-bold text-neon">
             <Coins className="h-4 w-4" />
             {(data?.balance ?? 0).toLocaleString()}
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-5xl px-6 py-10">
-        <h1 className="font-display text-center text-4xl font-bold tracking-tight">
+      <main className="mx-auto max-w-5xl px-4 py-8 sm:px-6 sm:py-10">
+        <h1 className="font-display text-center text-3xl font-bold tracking-tight sm:text-4xl">
           Fuel up
         </h1>
         <p className="mx-auto mt-3 max-w-md text-center text-muted-foreground">
           Tokens never expire and work across every engine. Choose your charge.
         </p>
 
-        <div className="mt-12 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+        {checkoutBanner === "success" && (
+          <div className="mx-auto mt-6 max-w-xl rounded-xl border border-neon/40 bg-neon/10 p-4 text-center text-sm text-neon">
+            Stripe Checkout completed. Your token balance updates automatically as soon as the
+            webhook settles.
+          </div>
+        )}
+        {checkoutBanner === "canceled" && (
+          <div className="mx-auto mt-6 max-w-xl rounded-xl border border-border bg-card p-4 text-center text-sm text-muted-foreground">
+            Checkout canceled — no charges were made.
+          </div>
+        )}
+        {checkoutUrl && (
+          <div className="mx-auto mt-6 max-w-xl rounded-xl border border-neon/40 bg-card p-4 text-center text-sm">
+            <a
+              href={checkoutUrl}
+              className="inline-flex min-h-[44px] items-center gap-2 font-semibold text-neon underline"
+            >
+              Continue to Stripe Checkout <ExternalLink className="h-4 w-4" />
+            </a>
+          </div>
+        )}
+        {isPreviewMode && (
+          <p className="mx-auto mt-4 max-w-xl text-center text-xs text-ember">
+            Preview Sandbox Mode: Pack purchases simulate Stripe fulfillment locally (no real
+            payment). Connect Supabase & Stripe keys for live billing.
+          </p>
+        )}
+
+        <div className="mt-10 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
           {TOKEN_PACKS.map((pack) => (
             <div
               key={pack.id}
               className={`flex flex-col rounded-2xl border p-6 text-center ${
-                pack.featured
-                  ? "border-neon/50 bg-neon/5 glow-primary"
-                  : "border-border bg-card"
+                pack.featured ? "border-neon/50 bg-neon/5 glow-primary" : "border-border bg-card"
               }`}
             >
               {pack.featured && (
@@ -108,19 +198,14 @@ function TokensPage() {
               <p className="font-display mt-2 text-4xl font-bold text-neon">
                 {pack.tokens.toLocaleString()}
               </p>
-              <p className="text-xs uppercase tracking-widest text-muted-foreground">
-                tokens
-              </p>
-              <p className="mt-4 text-2xl font-semibold">
-                ${(pack.priceCents / 100).toFixed(0)}
-              </p>
-              <p className="mt-1 flex-1 text-sm text-muted-foreground">
-                {pack.tagline}
-              </p>
+              <p className="text-xs uppercase tracking-widest text-muted-foreground">tokens</p>
+              <p className="mt-4 text-2xl font-semibold">${(pack.priceCents / 100).toFixed(0)}</p>
+              <p className="mt-1 flex-1 text-sm text-muted-foreground">{pack.tagline}</p>
               <button
+                type="button"
                 onClick={() => handleBuy(pack.id)}
                 disabled={busyPack !== null}
-                className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 text-sm font-bold text-primary-foreground transition-transform hover:scale-[1.03] disabled:opacity-50 glow-primary"
+                className="mt-6 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 text-sm font-bold text-primary-foreground transition-transform hover:scale-[1.03] disabled:opacity-50 glow-primary"
               >
                 {busyPack === pack.id ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -142,7 +227,7 @@ function TokensPage() {
               {data.orders.map((order) => (
                 <li
                   key={order.id}
-                  className="flex items-center justify-between rounded-lg border border-border bg-card px-3 py-2 text-sm"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm"
                 >
                   <span>
                     {order.pack_id} · {order.tokens.toLocaleString()} tokens

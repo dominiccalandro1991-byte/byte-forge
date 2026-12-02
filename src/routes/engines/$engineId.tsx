@@ -4,6 +4,7 @@ import { useServerFn } from "@tanstack/react-start";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  CalendarClock,
   Coins,
   Download,
   Loader2,
@@ -14,7 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { ENGINE_MAP } from "@/lib/engines";
-import { computeClient, type EngineResult } from "@/lib/engine-compute";
+import { computeClient, estimateValueSaved, type EngineResult } from "@/lib/engine-compute";
 import { getEngineHistory, recordClientRun, runEngine } from "@/lib/engines.functions";
 import { useAuth } from "@/hooks/use-auth";
 import { Button } from "@/components/ui/button";
@@ -45,11 +46,13 @@ export const Route = createFileRoute("/engines/$engineId")({
       ],
     };
   },
-  component: () => {
-    const { engineId } = Route.useParams();
-    return <EnginePage key={engineId} engineId={engineId} />;
-  },
+  component: EngineRouteView,
 });
+
+function EngineRouteView() {
+  const { engineId } = Route.useParams();
+  return <EnginePage key={engineId} engineId={engineId} />;
+}
 
 function EnginePage({ engineId }: { engineId: string }) {
   const engine = ENGINE_MAP.get(engineId);
@@ -74,11 +77,12 @@ function EnginePage({ engineId }: { engineId: string }) {
     enabled: Boolean(session),
     retry: false,
   });
+
   if (!engine)
     return (
-      <main className="p-6">
-        <h1>Unknown engine</h1>
-        <Button asChild variant="outline">
+      <main className="min-h-[100dvh] bg-background p-6">
+        <h1 className="font-display text-2xl font-bold">Unknown engine</h1>
+        <Button asChild variant="outline" className="mt-4 min-h-[44px]">
           <Link to="/dashboard">Console</Link>
         </Button>
       </main>
@@ -101,8 +105,11 @@ function EnginePage({ engineId }: { engineId: string }) {
         await save({ data: { engineId: activeEngine.id, input: storedInput, result: output } });
         setResult(output);
       } else {
-        const response = await run({ data: { engineId: activeEngine.id, prompt: input } });
-        setResult(response.result as EngineResult);
+        const response = (await run({ data: { engineId: activeEngine.id, prompt: input } })) as {
+          result: EngineResult;
+          balance: number;
+        };
+        setResult(response.result);
       }
       setResultInput(input);
       await Promise.all([
@@ -116,6 +123,7 @@ function EnginePage({ engineId }: { engineId: string }) {
       setBusy(false);
     }
   }
+
   function download() {
     if (!result) return;
     const url = URL.createObjectURL(
@@ -127,19 +135,20 @@ function EnginePage({ engineId }: { engineId: string }) {
     a.click();
     URL.revokeObjectURL(url);
   }
+
   return (
-    <div className="min-h-screen bg-background">
+    <div className="min-h-[100dvh] overflow-x-hidden bg-background pb-[env(safe-area-inset-bottom)]">
       <header className="border-b border-border">
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3">
-          <Button variant="ghost" size="sm" asChild>
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-2.5">
+          <Button variant="ghost" size="sm" asChild className="min-h-[44px]">
             <Link to="/dashboard">
               <ArrowLeft />
               Console
             </Link>
           </Button>
-          <span className="font-display font-semibold">EngineCore</span>
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/tokens">
+          <span className="font-display truncate font-semibold">EngineCore</span>
+          <Button variant="outline" size="sm" asChild className="min-h-[44px]">
+            <Link to="/tokens" aria-label="Token balance">
               <Coins />
               <span className="font-mono">{data?.balance ?? "—"}</span>
             </Link>
@@ -151,9 +160,23 @@ function EnginePage({ engineId }: { engineId: string }) {
           <p className="mb-2 font-mono text-xs text-neon">
             φ{String(engine.phi).padStart(2, "0")} / {engine.batch.toUpperCase()}
           </p>
-          <h1 className="font-display text-3xl font-semibold break-words">{engine.name}</h1>
-          <p className="mt-2 max-w-3xl text-sm text-muted-foreground">{engine.description}</p>
-          <p className="mt-3 font-mono text-xs text-ember">{engine.tokenCost} tokens / run</p>
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h1 className="font-display text-2xl font-semibold break-words sm:text-3xl">
+                {engine.name}
+              </h1>
+              <p className="mt-2 max-w-3xl text-sm text-muted-foreground">{engine.description}</p>
+              <p className="mt-3 font-mono text-xs text-ember">{engine.tokenCost} tokens / run</p>
+            </div>
+            {engine.mode !== "connection" && (
+              <Button variant="outline" asChild className="min-h-[44px]">
+                <Link to="/dashboard" hash="scheduler">
+                  <CalendarClock />
+                  Schedule Recurring
+                </Link>
+              </Button>
+            )}
+          </div>
         </div>
         <div className="grid min-w-0 gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
           <section className="min-w-0">
@@ -167,7 +190,7 @@ function EnginePage({ engineId }: { engineId: string }) {
             ) : (
               <form onSubmit={handleRun} className="space-y-4">
                 {engine.acceptsFile && (
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     <Input
                       ref={fileRef}
                       type="file"
@@ -187,6 +210,7 @@ function EnginePage({ engineId }: { engineId: string }) {
                     <Button
                       type="button"
                       variant="outline"
+                      className="min-h-[44px]"
                       onClick={() => fileRef.current?.click()}
                     >
                       <Upload />
@@ -234,7 +258,7 @@ function EnginePage({ engineId }: { engineId: string }) {
                               setParams((prev) => ({ ...prev, [p.key]: value }))
                             }
                           >
-                            <SelectTrigger id={`param-${p.key}`}>
+                            <SelectTrigger id={`param-${p.key}`} className="min-h-[44px]">
                               <SelectValue>{params[p.key] ?? String(p.default)}</SelectValue>
                             </SelectTrigger>
                             <SelectContent>
@@ -261,7 +285,7 @@ function EnginePage({ engineId }: { engineId: string }) {
                             onChange={(e) =>
                               setParams((prev) => ({ ...prev, [p.key]: e.target.value }))
                             }
-                            className="font-mono"
+                            className="min-h-[44px] font-mono"
                           />
                         )}
                       </div>
@@ -275,12 +299,16 @@ function EnginePage({ engineId }: { engineId: string }) {
                 )}
                 <div className="flex flex-wrap gap-2">
                   {session ? (
-                    <Button type="submit" disabled={busy || (engine.textInput && !input.trim())}>
+                    <Button
+                      type="submit"
+                      className="min-h-[44px]"
+                      disabled={busy || (engine.textInput && !input.trim())}
+                    >
                       {busy ? <Loader2 className="animate-spin" /> : <Play />}
                       {busy ? "Running…" : "Run engine"}
                     </Button>
                   ) : (
-                    <Button asChild disabled={loading}>
+                    <Button asChild disabled={loading} className="min-h-[44px]">
                       <Link to="/auth">
                         <LockKeyhole />
                         Sign in to run
@@ -290,6 +318,7 @@ function EnginePage({ engineId }: { engineId: string }) {
                   <Button
                     type="button"
                     variant="outline"
+                    className="min-h-[44px]"
                     disabled={busy}
                     onClick={() => {
                       setInput("");
@@ -314,6 +343,7 @@ function EnginePage({ engineId }: { engineId: string }) {
                 variant="ghost"
                 title="Download result"
                 aria-label="Download result"
+                className="min-h-[44px] min-w-[44px]"
                 disabled={!result}
                 onClick={download}
               >
@@ -339,15 +369,22 @@ function EnginePage({ engineId }: { engineId: string }) {
                 <Button
                   key={row.id}
                   variant="outline"
-                  className="h-auto justify-between gap-4 py-3"
+                  className="h-auto min-h-[44px] justify-between gap-4 py-3"
                   onClick={() => {
                     try {
-                      setResult(JSON.parse(row.result ?? "null"));
+                      const parsed = JSON.parse(row.result ?? "null") as EngineResult | null;
+                      if (!parsed) throw new Error("Empty result");
+                      let restoredInput = row.prompt;
                       try {
-                        setResultInput(JSON.parse(row.prompt).text ?? row.prompt);
+                        restoredInput = JSON.parse(row.prompt).text ?? row.prompt;
                       } catch {
-                        setResultInput(row.prompt);
+                        restoredInput = row.prompt;
                       }
+                      if (!parsed.valueSaved) {
+                        parsed.valueSaved = estimateValueSaved(engineId, restoredInput, parsed);
+                      }
+                      setResult(parsed);
+                      setResultInput(restoredInput);
                     } catch {
                       setError("This saved result cannot be opened.");
                     }
