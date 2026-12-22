@@ -80,7 +80,7 @@ function EnginePage({ engineId }: { engineId: string }) {
 
   if (!engine)
     return (
-      <main className="min-h-[100dvh] bg-background p-6">
+      <main className="min-h-[100dvh] bg-background p-6 pt-[max(1.5rem,env(safe-area-inset-top))] pb-[max(1.5rem,env(safe-area-inset-bottom))]">
         <h1 className="font-display text-2xl font-bold">Unknown engine</h1>
         <Button asChild variant="outline" className="mt-4 min-h-[44px]">
           <Link to="/dashboard">Console</Link>
@@ -138,16 +138,16 @@ function EnginePage({ engineId }: { engineId: string }) {
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-background pb-[env(safe-area-inset-bottom)]">
-      <header className="border-b border-border">
+      <header className="sticky top-0 z-50 border-b border-border bg-background/80 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-2 px-4 py-2.5">
-          <Button variant="ghost" size="sm" asChild className="min-h-[44px]">
+          <Button variant="ghost" size="sm" asChild className="min-h-[44px] min-w-[44px]">
             <Link to="/dashboard">
               <ArrowLeft />
               Console
             </Link>
           </Button>
           <span className="font-display truncate font-semibold">EngineCore</span>
-          <Button variant="outline" size="sm" asChild className="min-h-[44px]">
+          <Button variant="outline" size="sm" asChild className="min-h-[44px] min-w-[44px]">
             <Link to="/tokens" aria-label="Token balance">
               <Coins />
               <span className="font-mono">{data?.balance ?? "—"}</span>
@@ -236,7 +236,7 @@ function EnginePage({ engineId }: { engineId: string }) {
                       placeholder={engine.placeholder}
                       rows={10}
                       maxLength={100000}
-                      className="font-mono text-sm"
+                      className="font-mono text-base sm:text-sm"
                       required
                     />
                   </div>
@@ -258,12 +258,15 @@ function EnginePage({ engineId }: { engineId: string }) {
                               setParams((prev) => ({ ...prev, [p.key]: value }))
                             }
                           >
-                            <SelectTrigger id={`param-${p.key}`} className="min-h-[44px]">
+                            <SelectTrigger
+                              id={`param-${p.key}`}
+                              className="min-h-[44px] text-base sm:text-sm"
+                            >
                               <SelectValue>{params[p.key] ?? String(p.default)}</SelectValue>
                             </SelectTrigger>
                             <SelectContent>
                               {p.options.map((option) => (
-                                <SelectItem key={option} value={option}>
+                                <SelectItem key={option} value={option} className="min-h-[44px]">
                                   {option}
                                 </SelectItem>
                               ))}
@@ -285,7 +288,7 @@ function EnginePage({ engineId }: { engineId: string }) {
                             onChange={(e) =>
                               setParams((prev) => ({ ...prev, [p.key]: e.target.value }))
                             }
-                            className="min-h-[44px] font-mono"
+                            className="min-h-[44px] font-mono text-base sm:text-sm"
                           />
                         )}
                       </div>

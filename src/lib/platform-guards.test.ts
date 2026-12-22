@@ -27,9 +27,12 @@ describe("Byte-Forge platform & monetization guards", () => {
     expect(isSafePublicHttpUrl("http://localhost").ok).toBe(false);
   });
 
-  it("enforces idempotent starter grant and Stripe event deduplication", () => {
+  it("enforces idempotent starter grant and Stripe event deduplication", async () => {
     const store = new PreviewSandboxStore();
-    const user = store.signUp("dev@example.com", "pass-123");
+    await expect(store.signIn("ghost@example.com", "pass-123")).rejects.toThrow(
+      /Invalid email or password/,
+    );
+    const user = await store.signUp("dev@example.com", "pass-123");
     expect(user.granted).toBe(STARTER_GRANT_TOKENS);
     const second = store.claimStarterGrant(user.userId, "dev@example.com");
     expect(second.claimed).toBe(false);

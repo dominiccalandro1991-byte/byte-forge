@@ -62,71 +62,195 @@ export interface SandboxScheduledRun {
   updated_at: string;
 }
 
+function getWebCrypto(): Crypto {
+  if (typeof globalThis !== "undefined" && globalThis.crypto) {
+    return globalThis.crypto;
+  }
+  throw new Error("Web Crypto API is unavailable in this runtime");
+}
+
 function makeId(): string {
-  if (typeof globalThis !== "undefined" && globalThis.crypto?.randomUUID) {
-    return globalThis.crypto.randomUUID();
+  const webCrypto = getWebCrypto();
+  if (typeof webCrypto.randomUUID === "function") {
+    return webCrypto.randomUUID();
   }
-  return "id-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  const bytes = webCrypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = bytesToHex(bytes);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function quickHash(text: string): string {
-  let h1 = 0xdeadbeef,
-    h2 = 0x41c6ce57;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += (bytes[i] ?? 0).toString(16).padStart(2, "0");
   }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
-  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
-  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+  return out;
 }
 
-function toBase64Url(str: string): string {
-  if (typeof Buffer !== "undefined") {
-    return Buffer.from(str, "utf8").toString("base64url");
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> | null {
+  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+    return null;
   }
-  return btoa(unescape(encodeURIComponent(str)))
-    .replace(/\+/g, "-")
-    .replace(/\//g, "_")
-    .replace(/=+$/, "");
+  const buf = new ArrayBuffer(hex.length / 2);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
 }
 
-function fromBase64Url(b64: string): string {
-  if (typeof Buffer !== "undefined") {
-    return Buffer.from(b64, "base64url").toString("utf8");
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i] ?? 0);
   }
-  const padded =
-    b64.replace(/-/g, "+").replace(/_/g, "/") + "==".slice(0, (4 - (b64.length % 4)) % 4);
-  return decodeURIComponent(escape(atob(padded)));
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-const PREVIEW_SECRET = quickHash(Math.random().toString(36) + ":" + Date.now());
+function base64UrlToBytes(b64: string): Uint8Array<ArrayBuffer> | null {
+  if (!b64 || !/^[A-Za-z0-9_-]+$/.test(b64)) return null;
+  try {
+    const padded =
+      b64.replace(/-/g, "+").replace(/_/g, "/") + "==".slice(0, (4 - (b64.length % 4)) % 4);
+    const binary = atob(padded);
+    const buf = new ArrayBuffer(binary.length);
+    const out = new Uint8Array(buf);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 
-export function signPreviewToken(userId: string, email: string): string {
-  const payload = toBase64Url(JSON.stringify({ sub: userId, email }));
-  const sig = quickHash(`${PREVIEW_SECRET}:${payload}`);
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+const PBKDF2_ITERATIONS = 100_000;
+const PREVIEW_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+
+async function derivePasswordBytes(
+  password: string,
+  salt: Uint8Array<ArrayBuffer>,
+  iterations: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const webCrypto = getWebCrypto();
+  const enc = new TextEncoder();
+  const keyMaterial = await webCrypto.subtle.importKey(
+    "raw",
+    enc.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await webCrypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt,
+      iterations,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    256,
+  );
+  return new Uint8Array(bits);
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = getWebCrypto().getRandomValues(new Uint8Array(16));
+  const derived = await derivePasswordBytes(password, salt, PBKDF2_ITERATIONS);
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${bytesToHex(derived)}`;
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") return false;
+  const iterations = Number.parseInt(parts[1] ?? "", 10);
+  if (!Number.isInteger(iterations) || iterations < 1 || iterations > 500_000) return false;
+  const salt = hexToBytes(parts[2] ?? "");
+  const expected = hexToBytes(parts[3] ?? "");
+  if (!salt || !expected || salt.length < 16 || expected.length !== 32) return false;
+  const actual = await derivePasswordBytes(password, salt, iterations);
+  return constantTimeEqual(actual, expected);
+}
+
+function getPreviewSecretBytes(): Uint8Array<ArrayBuffer> {
+  const g = globalThis as typeof globalThis & {
+    __byteForgePreviewSecret?: Uint8Array<ArrayBuffer>;
+  };
+  if (!g.__byteForgePreviewSecret) {
+    const buf = new ArrayBuffer(32);
+    const bytes = new Uint8Array(buf);
+    getWebCrypto().getRandomValues(bytes);
+    g.__byteForgePreviewSecret = bytes;
+  }
+  return g.__byteForgePreviewSecret;
+}
+
+async function getPreviewSigningKey(): Promise<CryptoKey> {
+  return getWebCrypto().subtle.importKey(
+    "raw",
+    getPreviewSecretBytes(),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+}
+
+export async function signPreviewToken(userId: string, email: string): Promise<string> {
+  const enc = new TextEncoder();
+  const payloadBytes = enc.encode(
+    JSON.stringify({ sub: userId, email, exp: Date.now() + PREVIEW_TOKEN_TTL_MS }),
+  );
+  const payload = bytesToBase64Url(payloadBytes);
+  const key = await getPreviewSigningKey();
+  const sigBuf = await getWebCrypto().subtle.sign("HMAC", key, enc.encode(payload));
+  const sig = bytesToBase64Url(new Uint8Array(sigBuf));
   return `preview.${payload}.${sig}`;
 }
 
-export function verifyPreviewToken(token: string): { userId: string; email: string } | null {
+export async function verifyPreviewToken(
+  token: string,
+): Promise<{ userId: string; email: string } | null> {
   if (!token.startsWith("preview.")) return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [, payload, sig] = parts;
   if (!payload || !sig) return null;
 
-  const expectedSig = quickHash(`${PREVIEW_SECRET}:${payload}`);
-  if (sig !== expectedSig) return null;
+  const sigBytes = base64UrlToBytes(sig);
+  if (!sigBytes) return null;
 
   try {
-    const parsed = JSON.parse(fromBase64Url(payload)) as {
-      sub?: string;
-      email?: string;
+    const key = await getPreviewSigningKey();
+    const enc = new TextEncoder();
+    const valid = await getWebCrypto().subtle.verify("HMAC", key, sigBytes, enc.encode(payload));
+    if (!valid) return null;
+
+    const payloadBytes = base64UrlToBytes(payload);
+    if (!payloadBytes) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as {
+      sub?: unknown;
+      email?: unknown;
+      exp?: unknown;
     };
-    if (!parsed.sub || !parsed.email) return null;
+    if (typeof parsed.sub !== "string" || typeof parsed.email !== "string") return null;
+    if (
+      typeof parsed.exp !== "number" ||
+      !Number.isFinite(parsed.exp) ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
     return { userId: parsed.sub, email: parsed.email };
   } catch {
     return null;
@@ -153,14 +277,10 @@ export class PreviewSandboxStore {
   stripeEvents = new Set<string>();
   scheduledRuns = new Map<string, SandboxScheduledRun>();
 
-  private hashPassword(password: string): string {
-    return quickHash("byte-forge-pw:" + password);
-  }
-
-  signUp(
+  async signUp(
     email: string,
     password: string,
-  ): { userId: string; email: string; granted: number; balance: number } {
+  ): Promise<{ userId: string; email: string; granted: number; balance: number }> {
     const normalized = email.trim().toLowerCase();
     const existing = this.usersByEmail.get(normalized);
     if (existing) {
@@ -169,32 +289,27 @@ export class PreviewSandboxStore {
       );
     }
     const userId = makeId();
+    const passwordHash = await hashPassword(password);
     this.usersByEmail.set(normalized, {
       userId,
       email: normalized,
-      passwordHash: this.hashPassword(password),
+      passwordHash,
     });
     const claim = this.claimStarterGrant(userId, normalized);
     return { userId, email: normalized, granted: claim.granted, balance: claim.balance };
   }
 
-  signIn(
+  async signIn(
     email: string,
     password: string,
-  ): { userId: string; email: string; granted: number; balance: number } {
+  ): Promise<{ userId: string; email: string; granted: number; balance: number }> {
     const normalized = email.trim().toLowerCase();
     const existing = this.usersByEmail.get(normalized);
     if (!existing) {
-      const userId = makeId();
-      this.usersByEmail.set(normalized, {
-        userId,
-        email: normalized,
-        passwordHash: this.hashPassword(password),
-      });
-      const claim = this.claimStarterGrant(userId, normalized);
-      return { userId, email: normalized, granted: claim.granted, balance: claim.balance };
+      throw new Error("Invalid email or password.");
     }
-    if (existing.passwordHash !== this.hashPassword(password)) {
+    const matches = await verifyPassword(password, existing.passwordHash);
+    if (!matches) {
       throw new Error("Invalid email or password.");
     }
     const claim = this.claimStarterGrant(existing.userId, existing.email);

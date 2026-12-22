@@ -148,7 +148,8 @@ CREATE INDEX IF NOT EXISTS idx_engine_runs_user_created
 CREATE INDEX IF NOT EXISTS idx_engine_runs_user_engine_created
   ON public.engine_runs (user_id, engine_id, created_at DESC);
 
-GRANT SELECT, INSERT ON public.engine_runs TO authenticated;
+REVOKE INSERT ON public.engine_runs FROM authenticated;
+GRANT SELECT ON public.engine_runs TO authenticated;
 GRANT ALL ON public.engine_runs TO service_role;
 ALTER TABLE public.engine_runs ENABLE ROW LEVEL SECURITY;
 
@@ -158,9 +159,6 @@ CREATE POLICY "Users read own runs"
   USING (auth.uid() = user_id);
 
 DROP POLICY IF EXISTS "Users insert own runs" ON public.engine_runs;
-CREATE POLICY "Users insert own runs"
-  ON public.engine_runs FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() = user_id);
 
 -- 7. Scheduled recurring diagnostic runs
 CREATE TABLE IF NOT EXISTS public.scheduled_runs (
@@ -367,6 +365,7 @@ AS $$
 DECLARE
   inserted_event text;
   new_balance integer;
+  order_updated boolean := false;
 BEGIN
   IF _tokens IS NULL OR _tokens <= 0 THEN
     RAISE EXCEPTION 'invalid_tokens';
@@ -396,9 +395,10 @@ BEGIN
     UPDATE public.orders
     SET status = 'completed', provider_ref = COALESCE(provider_ref, _session_id)
     WHERE id = _order_id AND user_id = _user_id;
+    order_updated := FOUND;
   END IF;
 
-  IF NOT FOUND OR _order_id IS NULL THEN
+  IF NOT order_updated THEN
     INSERT INTO public.orders (user_id, pack_id, tokens, amount_cents, status, provider_ref)
     VALUES (_user_id, _pack_id, _tokens, _amount_cents, 'completed', _session_id);
   END IF;

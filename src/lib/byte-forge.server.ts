@@ -4,12 +4,118 @@ import Stripe from "stripe";
 import { z } from "zod";
 import type { Database } from "@/integrations/supabase/types";
 import { authenticateCronRequest } from "@/integrations/supabase/cron-auth";
-import { authenticateRequest, type AuthContext } from "@/integrations/supabase/auth-middleware";
+import {
+  authenticateRequest,
+  ServiceUnavailableError,
+  type AuthContext,
+} from "@/integrations/supabase/auth-middleware";
 import { isServerSupabaseAdminConfigured } from "@/integrations/supabase/config";
 import { ENGINE_MAP, TOKEN_PACKS } from "./engines";
 import { computeClient, estimateValueSaved, type EngineResult } from "./engine-compute";
 import { computeNextRunAt, previewSandbox, signPreviewToken } from "./preview-sandbox";
 import { isSafePublicHttpUrl } from "./url-safety";
+import { checkRateLimit, getClientKey, rateLimitResponse } from "./rate-limit";
+
+const MAX_WEBHOOK_BODY_BYTES = 128 * 1024;
+const API_RATE_WINDOW_MS = 60_000;
+const EDGE_PROBE_CONCURRENCY = 5;
+const EDGE_PROBE_TIMEOUT_MS = 5_000;
+const EDGE_MATRIX_TOTAL_BUDGET_MS = 20_000;
+
+export type EdgeProbeRow =
+  | { url: string; error: string }
+  | { url: string; status: number; minMs: number; avgMs: number; maxMs: number };
+
+async function mapWithLimit<T, R>(
+  items: ReadonlyArray<T>,
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      const item = items[idx];
+      if (item === undefined) break;
+      results[idx] = await fn(item, idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+export async function runEdgeLatencyMatrix(
+  prompt: string,
+  fetchImpl: typeof fetch = fetch,
+  options?: {
+    concurrency?: number;
+    probeTimeoutMs?: number;
+    totalBudgetMs?: number;
+  },
+): Promise<EdgeProbeRow[]> {
+  const urls = prompt.split(/\s+/).filter(Boolean).slice(0, 10);
+  if (urls.length === 0) return [];
+  const concurrency = Math.min(10, Math.max(1, options?.concurrency ?? EDGE_PROBE_CONCURRENCY));
+  const probeTimeoutMs = Math.max(10, options?.probeTimeoutMs ?? EDGE_PROBE_TIMEOUT_MS);
+  const totalBudgetMs = Math.max(
+    probeTimeoutMs,
+    options?.totalBudgetMs ?? EDGE_MATRIX_TOTAL_BUDGET_MS,
+  );
+  const deadline = Date.now() + totalBudgetMs;
+
+  return mapWithLimit(urls, concurrency, async (u): Promise<EdgeProbeRow> => {
+    const safeCheck = isSafePublicHttpUrl(u);
+    if (!safeCheck.ok) {
+      return { url: u, error: safeCheck.reason };
+    }
+    const times: number[] = [];
+    let status = 0;
+    for (let i = 0; i < 3; i++) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        status = -1;
+        times.push(0);
+        continue;
+      }
+      const timeoutMs = Math.min(probeTimeoutMs, remainingMs);
+      const t = Date.now();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetchImpl(safeCheck.url.toString(), {
+          method: "GET",
+          redirect: "manual",
+          signal: controller.signal,
+        });
+        status = res.status;
+        await res.body?.cancel();
+      } catch {
+        status = -1;
+      } finally {
+        clearTimeout(timer);
+      }
+      times.push(Date.now() - t);
+    }
+    return {
+      url: safeCheck.url.toString(),
+      status,
+      minMs: Math.min(...times),
+      avgMs: Math.round(times.reduce((a, b) => a + b, 0) / times.length),
+      maxMs: Math.max(...times),
+    };
+  });
+}
+
+export class ForbiddenError extends Error {
+  readonly status = 403;
+  constructor(message: string) {
+    super(message);
+    this.name = "ForbiddenError";
+  }
+}
 
 const AI_PROMPTS: Record<string, string> = {
   "codegen-orchestrator":
@@ -23,29 +129,92 @@ async function sha256(text: string): Promise<string> {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function getAllowedOrigins(): Set<string> {
+  const raw = process.env["ALLOWED_ORIGINS"] ?? "";
+  const set = new Set<string>();
+  for (const entry of raw.split(",")) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    try {
+      set.add(new URL(trimmed).origin.toLowerCase());
+    } catch {
+      console.warn("[byte-forge] ignoring invalid ALLOWED_ORIGINS entry");
+    }
+  }
+  return set;
+}
+
+function getTrustedHost(request: Request): string {
+  const host = request.headers.get("host")?.trim();
+  if (host) return host;
+  return new URL(request.url).host;
+}
+
 function getSafeOrigin(request: Request): string {
-  const host = request.headers.get("x-forwarded-host") || request.headers.get("host");
-  const proto =
-    request.headers.get("x-forwarded-proto") ||
-    (request.url.startsWith("https:") ? "https" : "http");
-  if (host) return `${proto}://${host}`;
-  return new URL(request.url).origin;
+  const host = getTrustedHost(request);
+  const reqUrl = new URL(request.url);
+  const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host);
+  const proto = process.env["NODE_ENV"] === "production" && !isLocal ? "https:" : reqUrl.protocol;
+  return `${proto}//${host}`;
 }
 
 function assertSameOrigin(request: Request): void {
-  const origin = request.headers.get("origin");
-  if (!origin) return;
-  const host = request.headers.get("x-forwarded-host") || request.headers.get("host");
-  if (!host) return;
-  try {
-    const parsed = new URL(origin);
-    if (parsed.host !== host) {
-      throw new Error("Cross-origin request blocked");
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message === "Cross-origin request blocked") throw err;
-    throw new Error("Invalid Origin header");
+  const origin = request.headers.get("origin")?.trim();
+  if (!origin) {
+    throw new ForbiddenError("Cross-origin request blocked: missing Origin header");
   }
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    throw new ForbiddenError("Cross-origin request blocked: invalid Origin header");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ForbiddenError("Cross-origin request blocked: unsupported Origin protocol");
+  }
+  const allowlist = getAllowedOrigins();
+  if (allowlist.has(parsed.origin.toLowerCase())) {
+    return;
+  }
+  const trustedHost = getTrustedHost(request);
+  if (parsed.host.toLowerCase() !== trustedHost.toLowerCase()) {
+    throw new ForbiddenError("Cross-origin request blocked");
+  }
+}
+
+async function readBodyWithinLimit(request: Request, maxBytes: number): Promise<string | null> {
+  const contentLengthHeader = request.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return null;
+    }
+  }
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 export async function spendUserTokens(
@@ -63,7 +232,11 @@ export async function spendUserTokens(
   });
   if (error) {
     if (error.message.includes("insufficient_tokens")) throw new Error("INSUFFICIENT_TOKENS");
-    throw new Error(error.message);
+    console.error("[byte-forge] spend_tokens RPC failed", {
+      code: error.code,
+      message: error.message,
+    });
+    throw new Error("Unable to deduct tokens right now.");
   }
   return data as number;
 }
@@ -77,13 +250,29 @@ export async function refundUserTokens(
     previewSandbox.grantTokens(ctx.userId, cost, "refund", `Refund: ${engineName} run failed`);
     return;
   }
-  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  await supabaseAdmin.rpc("grant_tokens", {
-    _user_id: ctx.userId,
-    _amount: cost,
-    _kind: "refund",
-    _note: `Refund: ${engineName} run failed`,
-  });
+  try {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { error } = await supabaseAdmin.rpc("grant_tokens", {
+      _user_id: ctx.userId,
+      _amount: cost,
+      _kind: "refund",
+      _note: `Refund: ${engineName} run failed`,
+    });
+    if (error) {
+      console.error("[byte-forge] refund grant_tokens failed", {
+        engineName,
+        cost,
+        code: error.code,
+        message: error.message,
+      });
+    }
+  } catch (err) {
+    console.error("[byte-forge] refund grant_tokens threw", {
+      engineName,
+      cost,
+      message: err instanceof Error ? err.message : "unknown",
+    });
+  }
 }
 
 export async function recordEngineRunRow(
@@ -118,7 +307,8 @@ export async function recordEngineRunRow(
     return;
   }
 
-  const { error } = await ctx.supabase.from("engine_runs").insert({
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  const { error } = await supabaseAdmin.from("engine_runs").insert({
     user_id: ctx.userId,
     engine_id: args.engineId,
     prompt: args.input,
@@ -128,7 +318,13 @@ export async function recordEngineRunRow(
     api_dollars_saved: valueSaved.apiDollarsSaved,
     scheduled_run_id: args.scheduledRunId ?? null,
   });
-  if (error) throw new Error("The result could not be saved.");
+  if (error) {
+    console.error("[byte-forge] engine_runs insert failed", {
+      code: error.code,
+      message: error.message,
+    });
+    throw new Error("The result could not be saved.");
+  }
 }
 
 export async function executeServerOrAiEngine(
@@ -185,42 +381,7 @@ export async function executeServerOrAiEngine(
       };
       result = { ...base, valueSaved: estimateValueSaved(engine.id, prompt, base) };
     } else if (engine.id === "edge-latency-matrix") {
-      const urls = prompt.split(/\s+/).filter(Boolean).slice(0, 10);
-      const rows = [];
-      for (const u of urls) {
-        const safeCheck = isSafePublicHttpUrl(u);
-        if (!safeCheck.ok) {
-          rows.push({ url: u, error: safeCheck.reason });
-          continue;
-        }
-        const times: number[] = [];
-        let status = 0;
-        for (let i = 0; i < 3; i++) {
-          const t = Date.now();
-          try {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 5000);
-            const res = await fetch(safeCheck.url.toString(), {
-              method: "GET",
-              redirect: "manual",
-              signal: controller.signal,
-            });
-            clearTimeout(timer);
-            status = res.status;
-            await res.body?.cancel();
-          } catch {
-            status = -1;
-          }
-          times.push(Date.now() - t);
-        }
-        rows.push({
-          url: safeCheck.url.toString(),
-          status,
-          minMs: Math.min(...times),
-          avgMs: Math.round(times.reduce((a, b) => a + b, 0) / 3),
-          maxMs: Math.max(...times),
-        });
-      }
+      const rows = await runEdgeLatencyMatrix(prompt);
       const base: Omit<EngineResult, "valueSaved"> = {
         status: "info",
         summary: `Probed ${rows.length} URL(s), 3 requests each.`,
@@ -407,12 +568,22 @@ export async function claimUserStarterGrant(ctx: AuthContext): Promise<{
     ctx.userEmail ? { _email: ctx.userEmail } : {},
   );
   if (error) {
+    console.error("[byte-forge] claim_starter_grant RPC failed", {
+      code: error.code,
+      message: error.message,
+    });
     // Fallback read if RPC hasn't been applied yet
-    const { data: bal } = await ctx.supabase
+    const { data: bal, error: balError } = await ctx.supabase
       .from("token_balances")
       .select("balance")
       .eq("user_id", ctx.userId)
       .maybeSingle();
+    if (balError) {
+      console.error("[byte-forge] claim_starter_grant fallback balance read failed", {
+        code: balError.code,
+        message: balError.message,
+      });
+    }
     return { claimed: false, granted: 0, balance: bal?.balance ?? 0 };
   }
   const parsed = (data ?? {}) as { claimed?: boolean; granted?: number; balance?: number };
@@ -438,10 +609,20 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
   }
 
   if (path === "/api/preview/auth" && request.method === "POST") {
+    const clientKey = getClientKey(request);
+    const rl = checkRateLimit(`preview_auth:${clientKey}`, 20, API_RATE_WINDOW_MS);
+    if (!rl.ok) return rateLimitResponse(rl.retryAfterSec);
+
     if (process.env["SUPABASE_URL"] && process.env["SUPABASE_PUBLISHABLE_KEY"]) {
       return Response.json(
         { error: "Preview auth disabled when Supabase is configured" },
         { status: 404 },
+      );
+    }
+    if (process.env["NODE_ENV"] === "production") {
+      return Response.json(
+        { error: "Preview authentication is disabled in production" },
+        { status: 503 },
       );
     }
     try {
@@ -449,17 +630,18 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
       const body = z
         .object({
           action: z.enum(["signup", "signin"]),
-          email: z.string().email(),
+          email: z.string().email().max(254),
           password: z.string().min(6).max(200),
         })
+        .strict()
         .parse(await request.json());
 
       const res =
         body.action === "signup"
-          ? previewSandbox.signUp(body.email, body.password)
-          : previewSandbox.signIn(body.email, body.password);
+          ? await previewSandbox.signUp(body.email, body.password)
+          : await previewSandbox.signIn(body.email, body.password);
 
-      const token = signPreviewToken(res.userId, res.email);
+      const token = await signPreviewToken(res.userId, res.email);
       return Response.json({
         session: {
           access_token: token,
@@ -470,18 +652,36 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
         balance: res.balance,
       });
     } catch (err) {
-      return Response.json(
-        { error: err instanceof Error ? err.message : "Authentication failed" },
-        { status: 400 },
-      );
+      if (err instanceof ForbiddenError) {
+        return Response.json({ error: err.message }, { status: 403 });
+      }
+      if (err instanceof z.ZodError) {
+        return Response.json({ error: "Invalid authentication request" }, { status: 400 });
+      }
+      const message = err instanceof Error ? err.message : "Authentication failed";
+      if (message === "Invalid email or password.") {
+        return Response.json({ error: message }, { status: 401 });
+      }
+      if (message.includes("already exists")) {
+        return Response.json({ error: message }, { status: 409 });
+      }
+      console.error("[byte-forge] preview auth error", { message });
+      return Response.json({ error: "Authentication failed" }, { status: 400 });
     }
   }
 
   if (path === "/api/stripe/checkout" && request.method === "POST") {
+    const clientKey = getClientKey(request);
+    const rl = checkRateLimit(`stripe_checkout:${clientKey}`, 15, API_RATE_WINDOW_MS);
+    if (!rl.ok) return rateLimitResponse(rl.retryAfterSec);
+
     try {
       assertSameOrigin(request);
       const auth = await authenticateRequest(request);
-      const { packId } = z.object({ packId: z.string() }).parse(await request.json());
+      const { packId } = z
+        .object({ packId: z.string().max(64) })
+        .strict()
+        .parse(await request.json());
       const pack = TOKEN_PACKS.find((p) => p.id === packId);
       if (!pack) {
         return Response.json({ error: "Unknown token pack" }, { status: 400 });
@@ -529,7 +729,13 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
           })
           .select("id")
           .single();
-        if (orderErr) throw new Error(orderErr.message);
+        if (orderErr) {
+          console.error("[byte-forge] order insert failed", {
+            code: orderErr.code,
+            message: orderErr.message,
+          });
+          throw new Error("ORDER_CREATE_FAILED");
+        }
         orderId = orderRow.id;
       }
 
@@ -552,7 +758,7 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
         metadata: {
           user_id: auth.userId,
           pack_id: pack.id,
-          order_id: orderId ?? "",
+          ...(orderId ? { order_id: orderId } : {}),
           tokens: String(pack.tokens),
         },
         success_url: `${origin}/tokens?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
@@ -561,11 +767,17 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
 
       if (!auth.isSyntheticDemo && orderId) {
         const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-        await supabaseAdmin
+        const { error: updateErr } = await supabaseAdmin
           .from("orders")
           .update({ provider_ref: session.id })
           .eq("id", orderId)
           .eq("user_id", auth.userId);
+        if (updateErr) {
+          console.error("[byte-forge] order provider_ref update failed", {
+            code: updateErr.code,
+            message: updateErr.message,
+          });
+        }
       }
 
       return Response.json({
@@ -574,21 +786,36 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
         sessionId: session.id,
       });
     } catch (err) {
+      if (err instanceof ForbiddenError) {
+        return Response.json({ error: err.message }, { status: 403 });
+      }
+      if (err instanceof ServiceUnavailableError) {
+        return Response.json(
+          { error: "Authentication service is not configured" },
+          { status: 503 },
+        );
+      }
+      if (err instanceof z.ZodError) {
+        return Response.json({ error: "Invalid checkout request" }, { status: 400 });
+      }
       const message = err instanceof Error ? err.message : "Checkout initialization failed";
-      const status = message.startsWith("Unauthorized")
-        ? 401
-        : message.includes("Cross-origin")
-          ? 403
-          : 400;
-      return Response.json({ error: message }, { status });
+      if (message.startsWith("Unauthorized")) {
+        return Response.json({ error: "Unauthorized" }, { status: 401 });
+      }
+      console.error("[byte-forge] checkout error", { message });
+      return Response.json({ error: "Checkout initialization failed" }, { status: 500 });
     }
   }
 
   if (path === "/api/stripe/webhook" && request.method === "POST") {
+    const clientKey = getClientKey(request);
+    const rl = checkRateLimit(`stripe_webhook:${clientKey}`, 120, API_RATE_WINDOW_MS);
+    if (!rl.ok) return rateLimitResponse(rl.retryAfterSec);
+
     const webhookSecret = process.env["STRIPE_WEBHOOK_SECRET"];
     const stripeSecretKey = process.env["STRIPE_SECRET_KEY"];
     if (!webhookSecret || !stripeSecretKey) {
-      return Response.json({ error: "Stripe webhook secrets are not configured" }, { status: 500 });
+      return Response.json({ error: "Stripe webhook is not configured" }, { status: 503 });
     }
 
     const signature = request.headers.get("stripe-signature");
@@ -596,18 +823,19 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
       return Response.json({ error: "Missing stripe-signature header" }, { status: 400 });
     }
 
-    const rawBody = await request.text();
+    const rawBody = await readBodyWithinLimit(request, MAX_WEBHOOK_BODY_BYTES);
+    if (rawBody === null) {
+      return Response.json({ error: "Payload too large" }, { status: 413 });
+    }
     const stripe = new Stripe(stripeSecretKey);
     let event: Stripe.Event;
     try {
       event = stripe.webhooks.constructEvent(rawBody, signature, webhookSecret);
     } catch (err) {
-      return Response.json(
-        {
-          error: `Webhook signature verification failed: ${err instanceof Error ? err.message : "invalid"}`,
-        },
-        { status: 400 },
-      );
+      console.error("[byte-forge] webhook signature verification failed", {
+        message: err instanceof Error ? err.message : "invalid",
+      });
+      return Response.json({ error: "Webhook signature verification failed" }, { status: 400 });
     }
 
     if (event.type === "checkout.session.completed") {
@@ -629,14 +857,10 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
       }
 
       if (!isServerSupabaseAdminConfigured()) {
-        const res = previewSandbox.fulfillStripeCheckout({
-          eventId: event.id,
-          userId,
-          packId: pack.id,
-          orderId,
-          sessionId: session.id,
-        });
-        return Response.json({ received: true, duplicate: res.duplicate, isSyntheticDemo: true });
+        return Response.json(
+          { error: "Database service is not configured for webhook fulfillment" },
+          { status: 503 },
+        );
       }
 
       const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
@@ -647,12 +871,16 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
         _pack_id: pack.id,
         _tokens: pack.tokens,
         _amount_cents: pack.priceCents,
-        _order_id: orderId ?? "",
+        _order_id: orderId ?? null,
         _session_id: session.id,
       });
 
       if (error) {
-        return Response.json({ error: error.message }, { status: 500 });
+        console.error("[byte-forge] fulfill_stripe_checkout RPC failed", {
+          code: error.code,
+          message: error.message,
+        });
+        return Response.json({ error: "Webhook fulfillment failed" }, { status: 500 });
       }
 
       return Response.json({ received: true, ...(typeof data === "object" && data ? data : {}) });
@@ -662,6 +890,10 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
   }
 
   if (path === "/api/cron/run-scheduled" && request.method === "POST") {
+    const clientKey = getClientKey(request);
+    const rl = checkRateLimit(`cron_scheduled:${clientKey}`, 10, API_RATE_WINDOW_MS);
+    if (!rl.ok) return rateLimitResponse(rl.retryAfterSec);
+
     const authFailure = await authenticateCronRequest(request);
     if (authFailure) return authFailure;
 
@@ -695,7 +927,11 @@ export async function handleApiRoute(request: Request): Promise<Response | null>
       .limit(50);
 
     if (error) {
-      return Response.json({ error: error.message }, { status: 500 });
+      console.error("[byte-forge] cron scheduled_runs fetch failed", {
+        code: error.code,
+        message: error.message,
+      });
+      return Response.json({ error: "Failed to load scheduled runs" }, { status: 500 });
     }
 
     for (const row of dueRows ?? []) {

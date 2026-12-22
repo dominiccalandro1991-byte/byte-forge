@@ -1,6 +1,18 @@
-// @ts-nocheck — strict index checks disabled for dense numeric code; runtime-guarded.
 // Real client-side computations for each engine. Pure where possible.
 import * as acorn from "acorn";
+
+export const MAX_RECURSION_DEPTH = 64;
+export const MAX_AST_NODES = 10_000;
+export const MAX_INPUT_CHARS = 500_000;
+export const MAX_INPUT_LINES = 20_000;
+export const MAX_ARRAY_ITEMS = 10_000;
+
+export class EngineInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EngineInputError";
+  }
+}
 
 export interface ValueSaved {
   manualHoursSaved: number;
@@ -8,17 +20,251 @@ export interface ValueSaved {
   methodology: string;
 }
 
+export type EngineOutputValue =
+  | string
+  | number
+  | boolean
+  | null
+  | EngineOutputValue[]
+  | { [key: string]: EngineOutputValue | undefined };
+
 export interface EngineResult {
   status: "pass" | "fail" | "info";
   summary: string;
-  output: any;
+  output: EngineOutputValue;
   series?: { values: number[]; flagged: number[]; label: string };
   valueSaved?: ValueSaved;
 }
 
 type P = Record<string, string>;
-const n = (v: string | undefined, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
-const r = (x: number, d = 3) => (Number.isFinite(x) ? Number(x.toFixed(d)) : 0);
+const n = (v: string | undefined, d = 0): number =>
+  v !== undefined && Number.isFinite(Number(v)) ? Number(v) : d;
+const r = (x: number, d = 3): number => (Number.isFinite(x) ? Number(x.toFixed(d)) : 0);
+
+function assertInputBudget(text: string, label = "Input"): void {
+  if (text.length > MAX_INPUT_CHARS) {
+    throw new EngineInputError(
+      `${label} exceeds maximum length of ${MAX_INPUT_CHARS.toLocaleString()} characters.`,
+    );
+  }
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      lines++;
+      if (lines > MAX_INPUT_LINES) {
+        throw new EngineInputError(
+          `${label} exceeds maximum line count of ${MAX_INPUT_LINES.toLocaleString()}.`,
+        );
+      }
+    }
+  }
+}
+
+function assertBracketNestingDepth(
+  text: string,
+  maxDepth: number,
+  options: { includeParens: boolean; supportComments: boolean; label: string },
+): void {
+  let depth = 0;
+  let inString: string | null = null;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    const next = i + 1 < text.length ? text.charAt(i + 1) : "";
+
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inString !== null) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === inString) {
+        inString = null;
+      }
+      continue;
+    }
+
+    if (options.supportComments && ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (options.supportComments && ch === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"' || (options.supportComments && (ch === "'" || ch === "`"))) {
+      inString = ch;
+      continue;
+    }
+
+    const isOpen = ch === "{" || ch === "[" || (options.includeParens && ch === "(");
+    const isClose = ch === "}" || ch === "]" || (options.includeParens && ch === ")");
+    if (isOpen) {
+      depth++;
+      if (depth > maxDepth) {
+        throw new EngineInputError(
+          `${options.label} nesting depth exceeds maximum of ${maxDepth} levels.`,
+        );
+      }
+    } else if (isClose && depth > 0) {
+      depth--;
+    }
+  }
+}
+
+function sanitizeJsonValue(value: unknown, maxDepth: number, maxNodes: number): EngineOutputValue {
+  type TargetAssign =
+    | { kind: "root" }
+    | { kind: "array"; parent: EngineOutputValue[]; index: number }
+    | { kind: "object"; parent: { [key: string]: EngineOutputValue | undefined }; key: string };
+
+  let rootOut: EngineOutputValue = null;
+  const stack: Array<{ val: unknown; depth: number; assign: TargetAssign }> = [
+    { val: value, depth: 0, assign: { kind: "root" } },
+  ];
+  let nodes = 0;
+
+  const commit = (assign: TargetAssign, outVal: EngineOutputValue) => {
+    if (assign.kind === "root") rootOut = outVal;
+    else if (assign.kind === "array") assign.parent[assign.index] = outVal;
+    else assign.parent[assign.key] = outVal;
+  };
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) break;
+    if (current.depth > maxDepth) {
+      throw new EngineInputError(`JSON nesting depth exceeds maximum of ${maxDepth} levels.`);
+    }
+    const val = current.val;
+    if (
+      val === null ||
+      typeof val === "string" ||
+      typeof val === "number" ||
+      typeof val === "boolean"
+    ) {
+      commit(current.assign, val);
+      continue;
+    }
+    if (typeof val !== "object") {
+      commit(current.assign, null);
+      continue;
+    }
+
+    nodes++;
+    if (nodes > maxNodes) {
+      throw new EngineInputError(`JSON exceeds maximum node count of ${maxNodes}.`);
+    }
+
+    if (Array.isArray(val)) {
+      const outArr: EngineOutputValue[] = new Array(val.length).fill(null);
+      commit(current.assign, outArr);
+      for (let i = val.length - 1; i >= 0; i--) {
+        stack.push({
+          val: val[i],
+          depth: current.depth + 1,
+          assign: { kind: "array", parent: outArr, index: i },
+        });
+      }
+    } else {
+      const outObj: { [key: string]: EngineOutputValue | undefined } = {};
+      commit(current.assign, outObj);
+      const entries = Object.entries(val);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (!entry) continue;
+        stack.push({
+          val: entry[1],
+          depth: current.depth + 1,
+          assign: { kind: "object", parent: outObj, key: entry[0] },
+        });
+      }
+    }
+  }
+
+  return rootOut;
+}
+
+function scanJsBrackets(text: string, maxDepth: number): { balanced: boolean; unclosed: number } {
+  const pairs: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+  const stack: string[] = [];
+  let balanced = true;
+  let inString: string | null = null;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    const next = i + 1 < text.length ? text.charAt(i + 1) : "";
+
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inString !== null) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === inString) {
+        inString = null;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inString = ch;
+      continue;
+    }
+
+    if (ch === "(" || ch === "[" || ch === "{") {
+      stack.push(ch);
+      if (stack.length > maxDepth) {
+        throw new EngineInputError(`Source nesting depth exceeds maximum of ${maxDepth} levels.`);
+      }
+    } else {
+      const expected = pairs[ch];
+      if (expected !== undefined) {
+        if (stack.pop() !== expected) balanced = false;
+      }
+    }
+  }
+
+  return { balanced: balanced && stack.length === 0, unclosed: stack.length };
+}
 
 const ENGINE_BASELINES: Record<
   string,
@@ -197,17 +443,21 @@ export function estimateValueSaved(
   };
 }
 
-export async function sha256Hex(text: string) {
+export async function sha256Hex(text: string): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function parseCsv(text: string) {
+function parseCsv(text: string): {
+  header: string[];
+  rows: Record<string, string>[];
+  errors: string[];
+} {
   const lines = text.split(/\r?\n/).filter((l) => l.trim());
-  const split = (l: string) => {
+  const split = (l: string): string[] => {
     const out: string[] = [];
-    let cur = "",
-      q = false;
+    let cur = "";
+    let q = false;
     for (const ch of l) {
       if (ch === '"') q = !q;
       else if (ch === "," && !q) {
@@ -221,7 +471,8 @@ function parseCsv(text: string) {
   const header = split(lines[0] ?? "");
   const rows: Record<string, string>[] = [];
   const errors: string[] = [];
-  lines.slice(1).forEach((l, i) => {
+  const dataLines = lines.slice(1, MAX_ARRAY_ITEMS + 1);
+  dataLines.forEach((l, i) => {
     const cells = split(l);
     if (cells.length !== header.length)
       errors.push(`line ${i + 2}: expected ${header.length} fields, got ${cells.length}`);
@@ -231,40 +482,66 @@ function parseCsv(text: string) {
 }
 
 export function ingest(text: string): EngineResult {
+  assertInputBudget(text, "Ingestion input");
   const log: string[] = [];
   const t = text.trim();
-  let records: unknown[] = [];
+  let records: EngineOutputValue[] = [];
   let format = "text";
   const errors: string[] = [];
-  try {
-    const j = JSON.parse(t);
-    format = "json";
-    records = Array.isArray(j) ? j : [j];
-  } catch {
+  let parsedAsJson = false;
+
+  if (t.startsWith("{") || t.startsWith("[")) {
+    assertBracketNestingDepth(t, MAX_RECURSION_DEPTH, {
+      includeParens: false,
+      supportComments: false,
+      label: "JSON input",
+    });
+    try {
+      const parsed: unknown = JSON.parse(t);
+      const safeJson = sanitizeJsonValue(parsed, MAX_RECURSION_DEPTH, MAX_AST_NODES);
+      format = "json";
+      records = Array.isArray(safeJson) ? safeJson.slice(0, MAX_ARRAY_ITEMS) : [safeJson];
+      parsedAsJson = true;
+    } catch (err: unknown) {
+      if (err instanceof EngineInputError) throw err;
+    }
+  }
+
+  if (!parsedAsJson) {
     const lines = t.split(/\r?\n/).filter(Boolean);
     const ndjson = lines.length > 0 && lines.every((l) => l.trim().startsWith("{"));
     if (ndjson) {
       format = "ndjson";
-      lines.forEach((l, i) => {
+      lines.slice(0, MAX_ARRAY_ITEMS).forEach((l, i) => {
+        assertBracketNestingDepth(l, MAX_RECURSION_DEPTH, {
+          includeParens: false,
+          supportComments: false,
+          label: `NDJSON line ${i + 1}`,
+        });
         try {
-          records.push(JSON.parse(l));
-        } catch (e) {
-          errors.push(`line ${i + 1}: ${(e as Error).message}`);
+          const obj: unknown = JSON.parse(l);
+          records.push(sanitizeJsonValue(obj, MAX_RECURSION_DEPTH, MAX_AST_NODES));
+        } catch (err: unknown) {
+          if (err instanceof EngineInputError) throw err;
+          errors.push(`line ${i + 1}: ${err instanceof Error ? err.message : "invalid JSON"}`);
         }
       });
-    } else if (lines.length > 1 && lines[0].includes(",")) {
+    } else if (lines.length > 1 && (lines[0] ?? "").includes(",")) {
       format = "csv";
       const c = parseCsv(t);
       records = c.rows;
       errors.push(...c.errors);
     } else {
-      records = lines.map((l, i) => ({ line: i + 1, text: l }));
+      records = lines.slice(0, MAX_ARRAY_ITEMS).map((l, i) => ({ line: i + 1, text: l }));
     }
   }
+
   const fields = new Set<string>();
-  records.forEach(
-    (rec) => rec && typeof rec === "object" && Object.keys(rec).forEach((k) => fields.add(k)),
-  );
+  records.forEach((rec) => {
+    if (rec && typeof rec === "object" && !Array.isArray(rec)) {
+      Object.keys(rec).forEach((k) => fields.add(k));
+    }
+  });
   log.push(
     `[detect] format=${format}`,
     `[parse] bytes=${new TextEncoder().encode(text).length} lines=${text.split(/\n/).length}`,
@@ -280,25 +557,30 @@ export function ingest(text: string): EngineResult {
 }
 
 export function indexDoc(text: string): EngineResult {
+  assertInputBudget(text, "Document input");
   const kv: { key: string; value: string; line: number }[] = [];
   text.split(/\r?\n/).forEach((l, i) => {
     const m = l.match(/^\s*["']?([\w.\- ]{1,60}?)["']?\s*[:=]\s*(.+?)\s*,?$/);
-    if (m) kv.push({ key: m[1].trim(), value: m[2].replace(/^["']|["']$/g, ""), line: i + 1 });
+    if (m && m[1] !== undefined && m[2] !== undefined) {
+      kv.push({ key: m[1].trim(), value: m[2].replace(/^["']|["']$/g, ""), line: i + 1 });
+    }
   });
-  const freq: Record<string, number> = {};
-  (text.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? []).forEach((w) => (freq[w] = (freq[w] ?? 0) + 1));
-  const tokens = Object.entries(freq)
+  const freq = new Map<string, number>();
+  (text.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? []).forEach((w) =>
+    freq.set(w, (freq.get(w) ?? 0) + 1),
+  );
+  const tokens = [...freq.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 100)
     .map(([token, count]) => ({ token, count }));
   return {
     status: "info",
-    summary: `${kv.length} key-value pairs, ${Object.keys(freq).length} unique tokens`,
+    summary: `${kv.length} key-value pairs, ${freq.size} unique tokens`,
     output: {
       metadata: {
         chars: text.length,
         lines: text.split(/\n/).length,
-        uniqueTokens: Object.keys(freq).length,
+        uniqueTokens: freq.size,
       },
       keyValues: kv,
       tokens,
@@ -306,25 +588,31 @@ export function indexDoc(text: string): EngineResult {
   };
 }
 
-function numbers(text: string) {
-  return (text.match(/-?\d+(\.\d+)?(e-?\d+)?/gi) ?? []).map(Number).filter(Number.isFinite);
+function numbers(text: string): number[] {
+  return (text.match(/-?\d+(\.\d+)?(e-?\d+)?/gi) ?? [])
+    .slice(0, MAX_ARRAY_ITEMS)
+    .map(Number)
+    .filter(Number.isFinite);
 }
 
 export function anomaly(text: string, p: P): EngineResult {
+  assertInputBudget(text, "Anomaly input");
   const v = numbers(text);
   if (v.length < 4) return { status: "fail", summary: "Need at least 4 numbers", output: {} };
   const mean = v.reduce((a, b) => a + b, 0) / v.length;
   const sd = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / v.length);
   const s = [...v].sort((a, b) => a - b);
-  const q = (f: number) => {
-    const i = (s.length - 1) * f,
-      lo = Math.floor(i);
-    return s[lo] + (s[Math.ceil(i)] - s[lo]) * (i - lo);
+  const q = (f: number): number => {
+    const i = (s.length - 1) * f;
+    const lo = Math.floor(i);
+    const loVal = s[lo] ?? 0;
+    const hiVal = s[Math.ceil(i)] ?? loVal;
+    return loVal + (hiVal - loVal) * (i - lo);
   };
-  const q1 = q(0.25),
-    q3 = q(0.75),
-    iqr = q3 - q1;
-  const zt = n(p.z, 3);
+  const q1 = q(0.25);
+  const q3 = q(0.75);
+  const iqr = q3 - q1;
+  const zt = n(p["z"], 3);
   const flagged: number[] = [];
   const rows = v.map((x, i) => {
     const z = sd ? (x - mean) / sd : 0;
@@ -341,22 +629,34 @@ export function anomaly(text: string, p: P): EngineResult {
 }
 
 export function aegis(text: string): EngineResult {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim());
-  const csv = !lines[0]?.trim().startsWith("{");
+  assertInputBudget(text, "Aegis input");
+  const lines = text
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .slice(0, MAX_ARRAY_ITEMS);
+  const csv = !(lines[0]?.trim().startsWith("{") ?? false);
   const width = csv ? (lines[0]?.split(",").length ?? 0) : 0;
-  const good: string[] = [],
-    bad: { line: number; reason: string }[] = [];
+  const good: string[] = [];
+  const bad: { line: number; reason: string }[] = [];
   lines.forEach((l, i) => {
     if (csv) {
-      if (l.split(",").length === width && !l.split(",").some((c) => !c.trim())) good.push(l);
+      const cells = l.split(",");
+      if (cells.length === width && !cells.some((c) => !c.trim())) good.push(l);
       else bad.push({ line: i + 1, reason: "field count/empty field" });
     } else {
+      assertBracketNestingDepth(l, MAX_RECURSION_DEPTH, {
+        includeParens: false,
+        supportComments: false,
+        label: `Line ${i + 1}`,
+      });
       try {
-        const o = JSON.parse(l);
-        if (o && typeof o === "object") good.push(l);
+        const o: unknown = JSON.parse(l);
+        const safeObj = sanitizeJsonValue(o, MAX_RECURSION_DEPTH, MAX_AST_NODES);
+        if (safeObj && typeof safeObj === "object") good.push(l);
         else bad.push({ line: i + 1, reason: "not an object" });
-      } catch (e) {
-        bad.push({ line: i + 1, reason: (e as Error).message });
+      } catch (err: unknown) {
+        if (err instanceof EngineInputError) throw err;
+        bad.push({ line: i + 1, reason: err instanceof Error ? err.message : "invalid JSON" });
       }
     }
   });
@@ -376,12 +676,12 @@ export function aegis(text: string): EngineResult {
 }
 
 export function kinematic(p: P): EngineResult {
-  const a = n(p.loadA),
-    b = n(p.loadB),
-    L = n(p.span, 48),
-    S = Math.max(0.001, n(p.sectionModulus, 1.2)),
-    R = n(p.wheelRadius, 8),
-    Y = n(p.yield, 36000);
+  const a = n(p["loadA"]);
+  const b = n(p["loadB"]);
+  const L = n(p["span"], 48);
+  const S = Math.max(0.001, n(p["sectionModulus"], 1.2));
+  const R = n(p["wheelRadius"], 8);
+  const Y = n(p["yield"], 36000);
   const W = a + b;
   const M = (W * L) / 4; // center point load, lb·in
   const stress = M / S;
@@ -408,22 +708,25 @@ const CRR: Record<string, number> = {
   gravel: 0.02,
   sand: 0.3,
 };
+
 export function terrain(p: P): EngineResult {
-  const crr = CRR[p.terrain] ?? 0.02,
-    m = n(p.massKg, 250),
-    v = n(p.speed, 2),
-    base = n(p.baseRangeKm, 20);
-  const F = crr * m * 9.81,
-    P = F * v;
-  const mult = crr / CRR.concrete;
+  const terrainName = p["terrain"] ?? "";
+  const crr = (terrainName ? CRR[terrainName] : undefined) ?? 0.02;
+  const m = n(p["massKg"], 250);
+  const v = n(p["speed"], 2);
+  const base = n(p["baseRangeKm"], 20);
+  const F = crr * m * 9.81;
+  const power = F * v;
+  const concreteCrr = CRR["concrete"] ?? 0.01;
+  const mult = crr / concreteCrr;
   return {
     status: "info",
-    summary: `${p.terrain || "gravel"}: Crr ${crr}, ${r(F, 1)} N, range ${r(base / mult, 2)} km`,
+    summary: `${terrainName || "gravel"}: Crr ${crr}, ${r(F, 1)} N, range ${r(base / mult, 2)} km`,
     output: {
       table: CRR,
       crr,
       forceN: r(F, 2),
-      powerW: r(P, 1),
+      powerW: r(power, 1),
       dragMultiplier: r(mult, 2),
       rangeKm: r(base / mult, 2),
       formulas: ["F = Crr·m·g", "P = F·v", "range = base·Crr_concrete/Crr"],
@@ -432,16 +735,19 @@ export function terrain(p: P): EngineResult {
 }
 
 export function thermal(text: string, p: P): EngineResult {
+  assertInputBudget(text, "Telemetry input");
   const { header, rows } = parseCsv(text);
   if (!rows.length)
     return { status: "fail", summary: "Need CSV header and at least 1 telemetry row", output: {} };
-  const tk = header.find((h) => /temp/i.test(h)) ?? header[2] ?? header[0];
-  const kk = header.find((h) => /kw|power/i.test(h)) ?? header[1] ?? header[0];
-  const temps = rows.map((x) => n(x[tk])),
-    kws = rows.map((x) => n(x[kk]));
-  const lim = n(p.limit, 80);
+  const tk = header.find((h) => /temp/i.test(h)) ?? header[2] ?? header[0] ?? "temp";
+  const kk = header.find((h) => /kw|power/i.test(h)) ?? header[1] ?? header[0] ?? "kw";
+  const temps = rows.map((x) => n(x[tk]));
+  const kws = rows.map((x) => n(x[kk]));
+  const lim = n(p["limit"], 80);
   const flagged = temps.map((t, i) => (t > lim ? i : -1)).filter((i) => i >= 0);
-  const crossings = temps.filter((t, i) => i > 0 && temps[i - 1] <= lim && t > lim).length;
+  const crossings = temps.filter(
+    (t, i) => i > 0 && (temps[i - 1] ?? Number.POSITIVE_INFINITY) <= lim && t > lim,
+  ).length;
   return {
     status: flagged.length ? "fail" : "pass",
     summary: `${rows.length} samples, peak ${Math.max(...temps)}°C, ${crossings} limit crossings`,
@@ -462,13 +768,15 @@ const MAT: Record<string, { yieldMPa: number; E_GPa: number }> = {
   "aluminum-6061": { yieldMPa: 276, E_GPa: 68.9 },
   oak: { yieldMPa: 50, E_GPa: 11 },
 };
+
 export function structural(p: P): EngineResult {
-  const m = MAT[p.material] ?? MAT["steel-a36"];
-  const F = n(p.loadN, 3000),
-    L = n(p.lengthM, 1.2) * 1000,
-    b = n(p.widthMm, 40),
-    h = n(p.heightMm, 60),
-    t = n(p.wallMm, 3);
+  const matKey = p["material"] ?? "";
+  const m = (matKey ? MAT[matKey] : undefined) ?? { yieldMPa: 250, E_GPa: 200 };
+  const F = n(p["loadN"], 3000);
+  const L = n(p["lengthM"], 1.2) * 1000;
+  const b = n(p["widthMm"], 40);
+  const h = n(p["heightMm"], 60);
+  const t = n(p["wallMm"], 3);
   const I = Math.max(
     0.001,
     (b * h ** 3 - Math.max(0, b - 2 * t) * Math.max(0, h - 2 * t) ** 3) / 12,
@@ -478,10 +786,10 @@ export function structural(p: P): EngineResult {
   const defl = (F * L ** 3) / (48 * m.E_GPa * 1000 * I); // mm
   const sf = sigma > 0 ? m.yieldMPa / sigma : 999;
   return {
-    status: sf >= n(p.requiredSF, 2) ? "pass" : "fail",
+    status: sf >= n(p["requiredSF"], 2) ? "pass" : "fail",
     summary: `σ ${r(sigma, 1)} MPa, SF ${r(sf, 2)}, deflection ${r(defl, 2)} mm`,
     output: {
-      material: p.material || "steel-a36",
+      material: matKey || "steel-a36",
       momentOfInertiaMm4: r(I, 0),
       maxMomentNmm: r(M, 0),
       stressMPa: r(sigma, 2),
@@ -494,14 +802,15 @@ export function structural(p: P): EngineResult {
 }
 
 export function market(text: string, p: P): EngineResult {
+  assertInputBudget(text, "Market input");
   const { rows } = parseCsv(text);
-  const price = Math.max(0.01, n(p.price, 799)),
-    cap = n(p.capacity, 450);
+  const price = Math.max(0.01, n(p["price"], 799));
+  const cap = n(p["capacity"], 450);
   const out = rows.map((x) => {
-    const cp = Math.max(0.01, n(x.price, 1)),
-      cc = n(x.capacity);
+    const cp = Math.max(0.01, n(x["price"], 1));
+    const cc = n(x["capacity"]);
     return {
-      name: x.name,
+      name: x["name"] ?? "",
       price: cp,
       capacity: cc,
       priceDelta: r(price - cp, 2),
@@ -520,114 +829,271 @@ export function market(text: string, p: P): EngineResult {
   };
 }
 
-function trimAst(node: unknown, depth = 0): unknown {
-  if (Array.isArray(node)) return node.map((c) => trimAst(c, depth));
-  if (!node || typeof node !== "object") return node;
-  if (depth > 40) return "…";
-  const o: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(node))
-    if (k !== "start" && k !== "end") o[k] = trimAst(v, depth + 1);
-  return o;
+function inspectAndTrimAst(root: unknown): { nodeCount: number; trimmed: EngineOutputValue } {
+  type TargetAssign =
+    | { kind: "root" }
+    | { kind: "array"; parent: EngineOutputValue[]; index: number }
+    | { kind: "object"; parent: { [key: string]: EngineOutputValue | undefined }; key: string };
+
+  interface Frame {
+    val: unknown;
+    depth: number;
+    assign: TargetAssign;
+  }
+
+  let trimmedRoot: EngineOutputValue = null;
+  let astNodeCount = 0;
+  let visitedObjects = 0;
+
+  const commit = (assign: TargetAssign, value: EngineOutputValue | undefined) => {
+    if (assign.kind === "root") trimmedRoot = value ?? null;
+    else if (assign.kind === "array") assign.parent[assign.index] = value ?? null;
+    else assign.parent[assign.key] = value;
+  };
+
+  const stack: Frame[] = [{ val: root, depth: 0, assign: { kind: "root" } }];
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (!frame) break;
+
+    if (frame.depth > MAX_RECURSION_DEPTH) {
+      throw new EngineInputError(
+        `AST recursion depth exceeds maximum of ${MAX_RECURSION_DEPTH} levels.`,
+      );
+    }
+
+    const val = frame.val;
+    if (val === undefined) {
+      commit(frame.assign, undefined);
+      continue;
+    }
+    if (
+      val === null ||
+      typeof val === "string" ||
+      typeof val === "number" ||
+      typeof val === "boolean"
+    ) {
+      commit(frame.assign, val);
+      continue;
+    }
+    if (typeof val === "bigint") {
+      commit(frame.assign, val.toString());
+      continue;
+    }
+    if (typeof val !== "object") {
+      commit(frame.assign, null);
+      continue;
+    }
+    if (val instanceof RegExp) {
+      commit(frame.assign, val.toString());
+      continue;
+    }
+
+    visitedObjects++;
+    if (visitedObjects > MAX_AST_NODES * 4) {
+      throw new EngineInputError(`AST exceeds maximum object count.`);
+    }
+
+    if (Array.isArray(val)) {
+      const outArr: EngineOutputValue[] = new Array(val.length).fill(null);
+      commit(frame.assign, outArr);
+      for (let i = val.length - 1; i >= 0; i--) {
+        stack.push({
+          val: val[i],
+          depth: frame.depth,
+          assign: { kind: "array", parent: outArr, index: i },
+        });
+      }
+      continue;
+    }
+
+    if ("type" in val) {
+      astNodeCount++;
+      if (astNodeCount > MAX_AST_NODES) {
+        throw new EngineInputError(`AST node count exceeds maximum of ${MAX_AST_NODES} nodes.`);
+      }
+    }
+
+    const outObj: { [key: string]: EngineOutputValue | undefined } = {};
+    commit(frame.assign, outObj);
+    const entries = Object.entries(val);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (!entry) continue;
+      const [k, v] = entry;
+      if (k === "start" || k === "end") continue;
+      stack.push({
+        val: v,
+        depth: frame.depth + 1,
+        assign: { kind: "object", parent: outObj, key: k },
+      });
+    }
+  }
+
+  return { nodeCount: astNodeCount, trimmed: trimmedRoot };
 }
 
 export function ast(text: string): EngineResult {
+  assertInputBudget(text, "Source input");
+  assertBracketNestingDepth(text, MAX_RECURSION_DEPTH, {
+    includeParens: true,
+    supportComments: true,
+    label: "Source",
+  });
   try {
     const tree = acorn.parse(text, {
       ecmaVersion: "latest",
       sourceType: "module",
       locations: false,
     });
-    let count = 0;
-    JSON.stringify(tree, (_k, v) => {
-      if (v && typeof v === "object" && "type" in v) count++;
-      return v;
-    });
-    return { status: "pass", summary: `Parsed ${count} AST nodes`, output: trimAst(tree) };
-  } catch (e) {
-    return { status: "fail", summary: `Parse error: ${(e as Error).message}`, output: {} };
+    const { nodeCount, trimmed } = inspectAndTrimAst(tree);
+    return { status: "pass", summary: `Parsed ${nodeCount} AST nodes`, output: trimmed };
+  } catch (err: unknown) {
+    if (err instanceof EngineInputError) throw err;
+    return {
+      status: "fail",
+      summary: `Parse error: ${err instanceof Error ? err.message : "unknown"}`,
+      output: {},
+    };
   }
 }
 
+interface ValidatedAstNode {
+  type?: string;
+  body?: ValidatedAstNode[] | ValidatedAstNode;
+  operator?: string;
+  kind?: string;
+  loc?: { start: { line: number } };
+  [key: string]: unknown;
+}
+
 export function validate(text: string): EngineResult {
+  assertInputBudget(text, "Source input");
+  assertBracketNestingDepth(text, MAX_RECURSION_DEPTH, {
+    includeParens: true,
+    supportComments: true,
+    label: "Source",
+  });
+  const bracketStatus = scanJsBrackets(text, MAX_RECURSION_DEPTH);
+
   const checks: { check: string; pass: boolean; detail: string }[] = [];
   let tree: acorn.Node | null = null;
   try {
     tree = acorn.parse(text, { ecmaVersion: "latest", sourceType: "module", locations: true });
     checks.push({ check: "Syntax", pass: true, detail: "parses" });
-  } catch (e) {
-    checks.push({ check: "Syntax", pass: false, detail: (e as Error).message });
+  } catch (err: unknown) {
+    checks.push({
+      check: "Syntax",
+      pass: false,
+      detail: err instanceof Error ? err.message : "syntax error",
+    });
   }
-  const stack: string[] = [];
-  let bal = true;
-  const pairs: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
-  for (const ch of text.replace(/(["'`])(?:\\.|(?!\1).)*\1|\/\/.*|\/\*[\s\S]*?\*\//g, "")) {
-    if ("([{".includes(ch)) stack.push(ch);
-    else if (pairs[ch]) {
-      if (stack.pop() !== pairs[ch]) bal = false;
-    }
-  }
+
   checks.push({
     check: "Bracket balance",
-    pass: bal && !stack.length,
-    detail: bal && !stack.length ? "balanced" : `unbalanced (${stack.length} open)`,
+    pass: bracketStatus.balanced,
+    detail: bracketStatus.balanced ? "balanced" : `unbalanced (${bracketStatus.unclosed} open)`,
   });
-  const issues: Record<string, string[]> = {
-    unreachable: [],
-    loose: [],
-    debugger: [],
-    emptyCatch: [],
-    vars: [],
+
+  const issues = {
+    unreachable: [] as string[],
+    loose: [] as string[],
+    debugger: [] as string[],
+    emptyCatch: [] as string[],
+    vars: [] as string[],
   };
-  interface AstNode {
-    type?: string;
-    body?: AstNode[] | AstNode;
-    operator?: string;
-    kind?: string;
-    loc?: { start: { line: number } };
-    [key: string]: unknown;
-  }
-  const walk = (node: AstNode | unknown) => {
-    if (!node || typeof node !== "object") return;
-    if (Array.isArray(node)) return node.forEach(walk);
-    const ast = node as AstNode;
-    if ((ast.type === "BlockStatement" || ast.type === "Program") && Array.isArray(ast.body)) {
-      const body = ast.body;
-      const idx = body.findIndex((s) =>
-        ["ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"].includes(
-          s.type ?? "",
-        ),
-      );
+
+  if (tree) {
+    const stack: Array<{ node: unknown; depth: number }> = [{ node: tree, depth: 0 }];
+    let astNodes = 0;
+
+    while (stack.length > 0) {
+      const current = stack.pop();
+      if (!current) break;
+      if (current.depth > MAX_RECURSION_DEPTH) {
+        throw new EngineInputError(
+          `AST traversal depth exceeds maximum of ${MAX_RECURSION_DEPTH} levels.`,
+        );
+      }
+
+      const raw = current.node;
+      if (!raw || typeof raw !== "object") continue;
+
+      if (Array.isArray(raw)) {
+        for (let i = raw.length - 1; i >= 0; i--) {
+          stack.push({ node: raw[i], depth: current.depth });
+        }
+        continue;
+      }
+
+      const astNode = raw as ValidatedAstNode;
+      if (typeof astNode.type === "string") {
+        astNodes++;
+        if (astNodes > MAX_AST_NODES) {
+          throw new EngineInputError(`AST node count exceeds maximum of ${MAX_AST_NODES} nodes.`);
+        }
+      }
+
       if (
-        idx >= 0 &&
-        idx < body.length - 1 &&
-        body[idx + 1]?.type !== "FunctionDeclaration" &&
-        body[idx + 1]?.loc?.start?.line
-      )
-        issues.unreachable.push(`line ${body[idx + 1].loc!.start.line}`);
+        (astNode.type === "BlockStatement" || astNode.type === "Program") &&
+        Array.isArray(astNode.body)
+      ) {
+        const body = astNode.body;
+        const idx = body.findIndex((s) =>
+          ["ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"].includes(
+            s.type ?? "",
+          ),
+        );
+        if (idx >= 0 && idx < body.length - 1) {
+          const nextStmt = body[idx + 1];
+          const line = nextStmt?.loc?.start?.line;
+          if (nextStmt && nextStmt.type !== "FunctionDeclaration" && line !== undefined) {
+            issues.unreachable.push(`line ${line}`);
+          }
+        }
+      }
+
+      if (
+        astNode.type === "BinaryExpression" &&
+        (astNode.operator === "==" || astNode.operator === "!=") &&
+        astNode.loc?.start?.line !== undefined
+      ) {
+        issues.loose.push(`line ${astNode.loc.start.line}`);
+      }
+
+      if (astNode.type === "DebuggerStatement" && astNode.loc?.start?.line !== undefined) {
+        issues.debugger.push(`line ${astNode.loc.start.line}`);
+      }
+
+      if (
+        astNode.type === "CatchClause" &&
+        astNode.body &&
+        typeof astNode.body === "object" &&
+        "body" in astNode.body &&
+        Array.isArray(astNode.body.body) &&
+        astNode.body.body.length === 0 &&
+        astNode.loc?.start?.line !== undefined
+      ) {
+        issues.emptyCatch.push(`line ${astNode.loc.start.line}`);
+      }
+
+      if (
+        astNode.type === "VariableDeclaration" &&
+        astNode.kind === "var" &&
+        astNode.loc?.start?.line !== undefined
+      ) {
+        issues.vars.push(`line ${astNode.loc.start.line}`);
+      }
+
+      for (const [k, child] of Object.entries(astNode)) {
+        if (k !== "loc" && child && typeof child === "object") {
+          stack.push({ node: child, depth: current.depth + 1 });
+        }
+      }
     }
-    if (
-      ast.type === "BinaryExpression" &&
-      (ast.operator === "==" || ast.operator === "!=") &&
-      ast.loc?.start?.line
-    )
-      issues.loose.push(`line ${ast.loc.start.line}`);
-    if (ast.type === "DebuggerStatement" && ast.loc?.start?.line)
-      issues.debugger.push(`line ${ast.loc.start.line}`);
-    if (
-      ast.type === "CatchClause" &&
-      ast.body &&
-      typeof ast.body === "object" &&
-      "body" in ast.body &&
-      Array.isArray((ast.body as { body: unknown[] }).body) &&
-      (ast.body as { body: unknown[] }).body.length === 0 &&
-      ast.loc?.start?.line
-    )
-      issues.emptyCatch.push(`line ${ast.loc.start.line}`);
-    if (ast.type === "VariableDeclaration" && ast.kind === "var" && ast.loc?.start?.line)
-      issues.vars.push(`line ${ast.loc.start.line}`);
-    for (const k in ast) if (k !== "loc") walk(ast[k]);
-  };
-  if (tree) walk(tree);
+  }
+
   const add = (check: string, arr: string[]) =>
     checks.push({
       check,
@@ -648,28 +1114,101 @@ export function validate(text: string): EngineResult {
 }
 
 export function runTests(text: string): Promise<EngineResult> {
-  const [code, tests = ""] = text.split(/^\s*\/\/\s*TESTS\s*$/m);
+  assertInputBudget(text, "Test harness input");
+  const [code = "", tests = ""] = text.split(/^\s*\/\/\s*TESTS\s*$/m);
   const cases = tests
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith("//"));
+    .filter((l) => l && !l.startsWith("//"))
+    .slice(0, 200);
   if (!cases.length)
     return Promise.resolve({
       status: "fail",
       summary: "No tests found after // TESTS",
       output: {},
     });
+  if (typeof document !== "undefined") {
+    const nonceBytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+    const nonce = [...nonceBytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const frameHtml = `<!doctype html><meta charset="utf-8"><script>
+window.addEventListener("message", (e) => {
+  const data = e.data;
+  if (!data || data.nonce !== ${JSON.stringify(nonce)}) return;
+  const { code, cases } = data;
+  const res = [];
+  const t0 = performance.now();
+  for (const c of cases) {
+    const s = performance.now();
+    try {
+      const ok = new Function(code + "\\nreturn (" + c + ");")();
+      res.push({ test: c, pass: ok === true, detail: ok === true ? "ok" : "returned " + String(ok), ms: +(performance.now() - s).toFixed(2) });
+    } catch (err) {
+      res.push({ test: c, pass: false, detail: String(err), ms: +(performance.now() - s).toFixed(2) });
+    }
+  }
+  parent.postMessage({ nonce: data.nonce, res, ms: +(performance.now() - t0).toFixed(2) }, "*");
+});
+parent.postMessage({ nonce: ${JSON.stringify(nonce)}, ready: true }, "*");
+</script>`;
+    return new Promise((resolve) => {
+      const iframe = document.createElement("iframe");
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.setAttribute("referrerpolicy", "no-referrer");
+      iframe.style.cssText = "position:fixed;left:-10000px;top:0;width:0;height:0;border:0";
+      let settled = false;
+      const cleanup = () => {
+        window.removeEventListener("message", onMessage);
+        clearTimeout(timer);
+        iframe.remove();
+      };
+      const onMessage = (e: MessageEvent) => {
+        if (e.source !== iframe.contentWindow) return;
+        const msg = e.data as {
+          nonce?: string;
+          ready?: boolean;
+          res?: { pass: boolean }[];
+          ms?: number;
+        };
+        if (!msg || msg.nonce !== nonce) return;
+        if (msg.ready) {
+          iframe.contentWindow?.postMessage({ nonce, code, cases }, "*");
+          return;
+        }
+        if (settled || !Array.isArray(msg.res)) return;
+        settled = true;
+        cleanup();
+        const res = msg.res;
+        const ms = typeof msg.ms === "number" ? msg.ms : 0;
+        const p = res.filter((x) => x.pass).length;
+        resolve({
+          status: p === res.length ? "pass" : "fail",
+          summary: `${p} passed, ${res.length - p} failed in ${ms} ms`,
+          output: { passed: p, failed: res.length - p, durationMs: ms, results: res },
+        });
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ status: "fail", summary: "Timed out after 5s", output: {} });
+      }, 5000);
+      window.addEventListener("message", onMessage);
+      iframe.srcdoc = frameHtml;
+      document.body.appendChild(iframe);
+    });
+  }
   if (typeof Worker === "undefined" || typeof URL.createObjectURL !== "function") {
     return Promise.resolve({
       status: "info",
-      summary: `Validated ${cases.length} test case(s) for browser WebWorker execution`,
+      summary: `Validated ${cases.length} test case(s) for browser sandbox execution`,
       output: {
         queuedCases: cases,
-        note: "Browser WebWorker required for isolated client test execution.",
+        note: "Browser sandboxed iframe required for isolated client test execution.",
       },
     });
   }
-  const src = `onmessage=e=>{const{code,cases}=e.data;const res=[];const t0=performance.now();for(const c of cases){const s=performance.now();try{const ok=new Function(code+"\\nreturn ("+c+");")();res.push({test:c,pass:ok===true,detail:ok===true?"ok":"returned "+String(ok),ms:+(performance.now()-s).toFixed(2)})}catch(err){res.push({test:c,pass:false,detail:String(err),ms:+(performance.now()-s).toFixed(2)})}}postMessage({res,ms:+(performance.now()-t0).toFixed(2)})}`;
+  // Fallback Worker (non-DOM env): disable ambient network/storage globals best-effort.
+  const src = `for(const k of ["fetch","XMLHttpRequest","WebSocket","EventSource","indexedDB","caches","importScripts"]){try{Object.defineProperty(globalThis,k,{value:undefined,writable:false,configurable:false})}catch{}}if(globalThis.navigator){try{Object.defineProperty(globalThis.navigator,"sendBeacon",{value:undefined,writable:false,configurable:false})}catch{}}onmessage=e=>{const{code,cases}=e.data;const res=[];const t0=performance.now();for(const c of cases){const s=performance.now();try{const ok=new Function(code+"\\nreturn ("+c+");")();res.push({test:c,pass:ok===true,detail:ok===true?"ok":"returned "+String(ok),ms:+(performance.now()-s).toFixed(2)})}catch(err){res.push({test:c,pass:false,detail:String(err),ms:+(performance.now()-s).toFixed(2)})}}postMessage({res,ms:+(performance.now()-t0).toFixed(2)})}`;
   return new Promise((resolve) => {
     const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
     const w = new Worker(url);
@@ -706,31 +1245,39 @@ export function runTests(text: string): Promise<EngineResult> {
 }
 
 export function targets(text: string, p: P): EngineResult {
+  assertInputBudget(text, "Targets input");
   const list = text
     .split(/\r?\n/)
     .filter((l) => l.trim())
+    .slice(0, MAX_ARRAY_ITEMS)
     .map((l) => {
-      const [name, url] = l.split(",").map((s) => s.trim());
+      const [name = "", url = ""] = l.split(",").map((s) => s.trim());
       let valid = false;
       try {
         valid = ["http:", "https:"].includes(new URL(url).protocol);
       } catch {
-        /* invalid */
+        valid = false;
       }
       return { name, url, valid };
     });
-  const sel = list.find((t) => t.name === p.select);
+  const selectedName = p["select"] ?? "";
+  const sel = list.find((t) => t.name === selectedName);
   return {
     status: sel?.valid ? "pass" : "fail",
     summary: sel
       ? `Selected ${sel.name} → ${sel.url}${sel.valid ? "" : " (invalid URL)"}`
-      : `Target "${p.select}" not in list`,
+      : `Target "${selectedName}" not in list`,
     output: { selected: sel ?? null, targets: list },
   };
 }
 
 export function viewport(html: string, p: P): Promise<EngineResult> {
-  const width = n(p.width, 390);
+  assertInputBudget(html, "HTML input");
+  const rawWidth = n(p["width"], 390);
+  const width = Math.min(
+    2560,
+    Math.max(240, Math.round(Number.isFinite(rawWidth) ? rawWidth : 390)),
+  );
   if (typeof document === "undefined") {
     const hasMetaViewport = /<meta[^>]+name=["']viewport["']/i.test(html);
     return Promise.resolve({
@@ -739,51 +1286,66 @@ export function viewport(html: string, p: P): Promise<EngineResult> {
       output: { width, hasMetaViewport, htmlBytes: html.length },
     });
   }
+  // Parse HTML inertly (no scripts, no external fetches) and mount an opaque-origin iframe (no allow-same-origin) with bounded cleanup.
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, "text/html");
+  const hasMetaViewport = Boolean(doc.querySelector('meta[name="viewport"]'));
+  const wideElements = [...doc.body.querySelectorAll("*")]
+    .slice(0, MAX_AST_NODES)
+    .map((el) => {
+      const styleAttr = el.getAttribute("style") ?? "";
+      const widthMatch = /(?:^|;)\s*(?:min-)?width\s*:\s*(\d+(?:\.\d+)?)px/i.exec(styleAttr);
+      const declaredWidth = widthMatch ? Number(widthMatch[1]) : 0;
+      const attrWidth = Number(el.getAttribute("width") ?? 0);
+      const effectiveWidth = Math.max(
+        Number.isFinite(declaredWidth) ? declaredWidth : 0,
+        Number.isFinite(attrWidth) ? attrWidth : 0,
+      );
+      return {
+        tag: el.tagName.toLowerCase(),
+        cls: el.getAttribute("class") ?? "",
+        width: Math.round(effectiveWidth),
+      };
+    })
+    .filter((x) => x.width > width)
+    .slice(0, 50);
+
   return new Promise((resolve) => {
     const f = document.createElement("iframe");
-    f.setAttribute("sandbox", "allow-same-origin");
+    f.setAttribute("sandbox", "");
+    f.setAttribute("referrerpolicy", "no-referrer");
     f.style.cssText = `position:fixed;left:-10000px;top:0;width:${width}px;height:800px;border:0`;
-    f.srcdoc = html;
-    f.onload = () => {
-      const d = f.contentDocument;
-      if (!d?.body) {
-        f.remove();
-        resolve({ status: "fail", summary: "Unable to measure the supplied HTML", output: {} });
-        return;
-      }
-      const sw = d.documentElement.scrollWidth;
-      const over = [...d.body.querySelectorAll("*")]
-        .map((el) => {
-          const b = el.getBoundingClientRect();
-          return {
-            tag: el.tagName.toLowerCase(),
-            cls: (el as HTMLElement).className || "",
-            right: Math.round(b.right),
-            width: Math.round(b.width),
-          };
-        })
-        .filter((x) => x.right > width)
-        .slice(0, 50);
-      const height = d.documentElement.scrollHeight;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
       f.remove();
+      const pass = hasMetaViewport && wideElements.length === 0;
       resolve({
-        status: sw <= width && !over.length ? "pass" : "fail",
-        summary: `At ${width}px: scrollWidth ${sw}px, ${over.length} overflowing elements, height ${height}px`,
-        output: { width, scrollWidth: sw, height, overflowing: over },
+        status: pass ? "pass" : "fail",
+        summary: `Sandboxed check at ${width}px: viewport meta ${hasMetaViewport ? "present" : "missing"}, ${wideElements.length} declared-width overflow element(s)`,
+        output: { width, hasMetaViewport, overflowing: wideElements, htmlBytes: html.length },
       });
     };
+    const timer = setTimeout(finish, 3000);
+    f.onload = finish;
+    f.onerror = finish;
+    f.srcdoc = html;
     document.body.appendChild(f);
   });
 }
 
 export async function causal(text: string): Promise<EngineResult> {
+  assertInputBudget(text, "Log input");
   const blocks = text
     .split(/\n(?=.*(?:error|fail|exception|FAILED))/i)
     .map((b) => b.trim())
-    .filter((b) => /error|fail|exception/i.test(b));
+    .filter((b) => /error|fail|exception/i.test(b))
+    .slice(0, MAX_ARRAY_ITEMS);
   const map = new Map<string, { signature: string; count: number; sample: string }>();
   for (const b of blocks) {
-    const first = b.split("\n")[0];
+    const first = b.split("\n")[0] ?? "";
     const norm = first
       .replace(/0x[0-9a-f]+/gi, "<hex>")
       .replace(/[0-9a-f]{7,40}/gi, "<sha>")
@@ -806,6 +1368,7 @@ export async function causal(text: string): Promise<EngineResult> {
 }
 
 export function dojo(text: string): EngineResult {
+  assertInputBudget(text, "Incident corpus");
   const [q, ...docs] = text
     .split(/^\s*---\s*$/m)
     .map((s) => s.trim())
@@ -816,31 +1379,35 @@ export function dojo(text: string): EngineResult {
       summary: "Need a query and at least one incident separated by ---",
       output: {},
     };
-  const tok = (s: string) => s.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
-  const all = [q, ...docs].map(tok);
-  const df: Record<string, number> = {};
-  all.forEach((t) => new Set(t).forEach((w) => (df[w] = (df[w] ?? 0) + 1)));
-  const vec = (t: string[]) => {
-    const v: Record<string, number> = {};
-    t.forEach((w) => (v[w] = (v[w] ?? 0) + 1));
-    for (const w in v) v[w] *= Math.log((all.length + 1) / (df[w] + 1)) + 1;
+  const boundedDocs = docs.slice(0, MAX_ARRAY_ITEMS);
+  const tok = (s: string): string[] => s.toLowerCase().match(/[a-z0-9]{2,}/g) ?? [];
+  const all = [q, ...boundedDocs].map(tok);
+  const df = new Map<string, number>();
+  all.forEach((t) => new Set(t).forEach((w) => df.set(w, (df.get(w) ?? 0) + 1)));
+  const vec = (t: string[]): Map<string, number> => {
+    const v = new Map<string, number>();
+    t.forEach((w) => v.set(w, (v.get(w) ?? 0) + 1));
+    for (const [w, count] of v.entries()) {
+      v.set(w, count * (Math.log((all.length + 1) / ((df.get(w) ?? 0) + 1)) + 1));
+    }
     return v;
   };
-  const cos = (a: Record<string, number>, b: Record<string, number>) => {
-    let d = 0,
-      na = 0,
-      nb = 0;
-    for (const k in a) {
-      na += a[k] ** 2;
-      if (b[k]) d += a[k] * b[k];
+  const cos = (a: Map<string, number>, b: Map<string, number>): number => {
+    let d = 0;
+    let na = 0;
+    let nb = 0;
+    for (const [k, va] of a.entries()) {
+      na += va ** 2;
+      const vb = b.get(k);
+      if (vb !== undefined) d += va * vb;
     }
-    for (const k in b) nb += b[k] ** 2;
+    for (const vb of b.values()) nb += vb ** 2;
     return na && nb ? d / Math.sqrt(na * nb) : 0;
   };
-  const qv = vec(all[0]);
-  const ranked = docs
+  const qv = vec(all[0] ?? []);
+  const ranked = boundedDocs
     .map((d, i) => {
-      const s = cos(qv, vec(all[i + 1]));
+      const s = cos(qv, vec(all[i + 1] ?? []));
       return {
         rank: 0,
         similarity: r(s, 4),
@@ -852,39 +1419,46 @@ export function dojo(text: string): EngineResult {
     .map((x, i) => ({ ...x, rank: i + 1 }));
   return {
     status: "info",
-    summary: `Top match similarity ${ranked[0].similarity}`,
+    summary: `Top match similarity ${ranked[0]?.similarity ?? 0}`,
     output: ranked,
   };
 }
 
 export async function scope(text: string): Promise<EngineResult> {
+  assertInputBudget(text, "Env input");
   const { z } = await import("zod");
   const results: { key: string; pass: boolean; rule: string }[] = [];
   const seen = new Set<string>();
-  text.split(/\r?\n/).forEach((raw, i) => {
-    const l = raw.trim();
-    if (!l || l.startsWith("#")) return;
-    const m = l.match(/^(?:export\s+)?([^=]+)=(.*)$/);
-    if (!m) return results.push({ key: `line ${i + 1}`, pass: false, rule: "not KEY=VALUE" });
-    const key = m[1].trim();
-    const val = m[2].trim().replace(/^["']|["']$/g, "");
-    const fail = (rule: string) => results.push({ key, pass: false, rule });
-    if (seen.has(key)) fail("duplicate key");
-    seen.add(key);
-    if (!/^[A-Z][A-Z0-9_]*$/.test(key)) fail("key must be UPPER_SNAKE_CASE");
-    if (!val) fail("empty value");
-    if (/changeme|your[_-]|xxx|todo|<.*>/i.test(val)) fail("placeholder value");
-    if (/URL$|_URI$/.test(key) && !z.string().url().safeParse(val).success) fail("invalid URL");
-    if (/PORT$/.test(key) && !z.coerce.number().int().min(1).max(65535).safeParse(val).success)
-      fail("port must be 1-65535");
-    if (/EMAIL/.test(key) && !z.string().email().safeParse(val).success) fail("invalid email");
-    if (/SECRET|TOKEN|PASSWORD|_KEY$/.test(key) && val.length < 16)
-      fail("secret shorter than 16 chars");
-    if (/^(true|false)$/i.test(val) === false && /^(ENABLE|DISABLE|IS_|USE_)/.test(key))
-      fail("boolean flag must be true/false");
-    if (!results.some((x) => x.key === key && !x.pass))
-      results.push({ key, pass: true, rule: "all rules" });
-  });
+  text
+    .split(/\r?\n/)
+    .slice(0, MAX_ARRAY_ITEMS)
+    .forEach((raw, i) => {
+      const l = raw.trim();
+      if (!l || l.startsWith("#")) return;
+      const m = l.match(/^(?:export\s+)?([^=]+)=(.*)$/);
+      if (!m || m[1] === undefined || m[2] === undefined) {
+        results.push({ key: `line ${i + 1}`, pass: false, rule: "not KEY=VALUE" });
+        return;
+      }
+      const key = m[1].trim();
+      const val = m[2].trim().replace(/^["']|["']$/g, "");
+      const fail = (rule: string) => results.push({ key, pass: false, rule });
+      if (seen.has(key)) fail("duplicate key");
+      seen.add(key);
+      if (!/^[A-Z][A-Z0-9_]*$/.test(key)) fail("key must be UPPER_SNAKE_CASE");
+      if (!val) fail("empty value");
+      if (/changeme|your[_-]|xxx|todo|<.*>/i.test(val)) fail("placeholder value");
+      if (/URL$|_URI$/.test(key) && !z.string().url().safeParse(val).success) fail("invalid URL");
+      if (/PORT$/.test(key) && !z.coerce.number().int().min(1).max(65535).safeParse(val).success)
+        fail("port must be 1-65535");
+      if (/EMAIL/.test(key) && !z.string().email().safeParse(val).success) fail("invalid email");
+      if (/SECRET|TOKEN|PASSWORD|_KEY$/.test(key) && val.length < 16)
+        fail("secret shorter than 16 chars");
+      if (/^(true|false)$/i.test(val) === false && /^(ENABLE|DISABLE|IS_|USE_)/.test(key))
+        fail("boolean flag must be true/false");
+      if (!results.some((x) => x.key === key && !x.pass))
+        results.push({ key, pass: true, rule: "all rules" });
+    });
   const failed = results.filter((x) => !x.pass);
   return {
     status: failed.length ? "fail" : "pass",
@@ -893,13 +1467,24 @@ export async function scope(text: string): Promise<EngineResult> {
   };
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 export async function seal(text: string, p: P): Promise<EngineResult> {
-  if (!p.passphrase || p.passphrase.length < 8)
+  assertInputBudget(text, "Secret input");
+  const passphrase = p["passphrase"] ?? "";
+  if (passphrase.length < 8)
     return { status: "fail", summary: "Passphrase must be at least 8 characters", output: {} };
   const enc = new TextEncoder();
-  const salt = crypto.getRandomValues(new Uint8Array(16)),
-    iv = crypto.getRandomValues(new Uint8Array(12));
-  const base = await crypto.subtle.importKey("raw", enc.encode(p.passphrase), "PBKDF2", false, [
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const base = await crypto.subtle.importKey("raw", enc.encode(passphrase), "PBKDF2", false, [
     "deriveKey",
   ]);
   const key = await crypto.subtle.deriveKey(
@@ -912,7 +1497,6 @@ export async function seal(text: string, p: P): Promise<EngineResult> {
   const ct = new Uint8Array(
     await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(text.trim())),
   );
-  const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u));
   return {
     status: "pass",
     summary: `Sealed ${text.trim().length} chars with AES-256-GCM`,
@@ -920,9 +1504,9 @@ export async function seal(text: string, p: P): Promise<EngineResult> {
       alg: "AES-256-GCM",
       kdf: "PBKDF2-SHA256",
       iterations: 310000,
-      salt: b64(salt),
-      iv: b64(iv),
-      ciphertext: b64(ct),
+      salt: uint8ToBase64(salt),
+      iv: uint8ToBase64(iv),
+      ciphertext: uint8ToBase64(ct),
       fingerprint: (await sha256Hex(text.trim())).slice(0, 16),
     },
   };

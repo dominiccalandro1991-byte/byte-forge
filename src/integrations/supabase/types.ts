@@ -251,9 +251,13 @@ export type Database = {
           _pack_id: string;
           _tokens: number;
           _amount_cents: number;
-          _order_id: string;
+          _order_id: string | null;
           _session_id: string;
         };
+        Returns: Json;
+      };
+      get_user_savings_summary: {
+        Args: Record<string, never>;
         Returns: Json;
       };
       grant_tokens: {

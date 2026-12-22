@@ -96,7 +96,7 @@ function Dashboard() {
   const [schedBusy, setSchedBusy] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
 
-  const { data, refetch } = useQuery({
+  const { data } = useQuery({
     queryKey: ["overview", session?.user.id],
     queryFn: () => fetchOverview(),
     enabled: !!session,
@@ -105,10 +105,6 @@ function Dashboard() {
   useEffect(() => {
     if (!loading && !session) navigate({ to: "/auth" });
   }, [loading, session, navigate]);
-
-  useEffect(() => {
-    if (session) refetch();
-  }, [session, refetch]);
 
   const selectedSchedEngine = useMemo(
     () => ENGINES.find((e) => e.id === schedEngineId) ?? ENGINES[0],
@@ -224,7 +220,7 @@ function Dashboard() {
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-background bg-grid pb-[env(safe-area-inset-bottom)]">
-      <header className="sticky top-0 z-50 border-b border-border/60 bg-background/70 backdrop-blur-xl">
+      <header className="sticky top-0 z-50 border-b border-border/60 bg-background/70 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 px-4 py-3 sm:px-6 sm:py-4">
           <div className="flex min-w-0 items-center gap-2">
             <Link to="/" className="flex min-h-[44px] items-center gap-2">
@@ -292,10 +288,10 @@ function Dashboard() {
             <p className="text-xs uppercase tracking-widest text-volt">
               Cumulative Lifetime Savings
             </p>
-            <div className="mt-3 grid grid-cols-3 gap-4">
+            <div className="mt-3 grid grid-cols-2 gap-4 sm:grid-cols-3">
               <div>
                 <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <Clock className="h-3.5 w-3.5 text-volt" /> Manual Hours
+                  <Clock className="h-3.5 w-3.5 shrink-0 text-volt" /> Manual Hours
                 </p>
                 <p className="font-display mt-1 text-2xl font-bold text-foreground sm:text-3xl">
                   {savings.totalManualHoursSaved.toFixed(1)}h
@@ -303,13 +299,13 @@ function Dashboard() {
               </div>
               <div>
                 <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <DollarSign className="h-3.5 w-3.5 text-neon" /> API $ Saved
+                  <DollarSign className="h-3.5 w-3.5 shrink-0 text-neon" /> API $ Saved
                 </p>
                 <p className="font-display mt-1 text-2xl font-bold text-neon sm:text-3xl">
                   ${savings.totalApiDollarsSaved.toFixed(2)}
                 </p>
               </div>
-              <div>
+              <div className="col-span-2 sm:col-span-1">
                 <p className="text-xs text-muted-foreground">Runs Logged</p>
                 <p className="font-display mt-1 text-2xl font-bold text-foreground sm:text-3xl">
                   {savings.totalRuns}
@@ -355,7 +351,7 @@ function Dashboard() {
                     setSchedPrompt("");
                   }
                 }}
-                className="min-h-[44px] w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+                className="min-h-[44px] w-full rounded-lg border border-input bg-background px-3 py-2 text-base text-foreground outline-none focus:ring-2 focus:ring-ring sm:text-sm"
               >
                 {ENGINES.map((eng) => (
                   <option key={eng.id} value={eng.id}>
@@ -374,7 +370,7 @@ function Dashboard() {
                 id="sched-frequency"
                 value={schedFreq}
                 onChange={(e) => setSchedFreq(e.target.value === "weekly" ? "weekly" : "daily")}
-                className="min-h-[44px] w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground outline-none focus:ring-2 focus:ring-ring"
+                className="min-h-[44px] w-full rounded-lg border border-input bg-background px-3 py-2 text-base text-foreground outline-none focus:ring-2 focus:ring-ring sm:text-sm"
               >
                 <option value="daily">Daily</option>
                 <option value="weekly">Weekly</option>
@@ -403,7 +399,7 @@ function Dashboard() {
                       ? "Requires external connection"
                       : "Uses default engine parameters"
                 }
-                className="min-h-[44px] w-full rounded-lg border border-input bg-background px-3 py-2 font-mono text-xs text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
+                className="min-h-[44px] w-full rounded-lg border border-input bg-background px-3 py-2 font-mono text-base text-foreground outline-none focus:ring-2 focus:ring-ring disabled:opacity-50 sm:text-xs"
               />
             </div>
 
@@ -528,7 +524,7 @@ function Dashboard() {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search 25 engines…"
-                className="min-h-[44px] w-full rounded-lg border border-input bg-card pl-9 pr-3 text-sm outline-none focus:ring-2 focus:ring-ring"
+                className="min-h-[44px] w-full rounded-lg border border-input bg-card pl-9 pr-3 text-base outline-none focus:ring-2 focus:ring-ring sm:text-sm"
               />
             </div>
           </div>
@@ -540,7 +536,7 @@ function Dashboard() {
               key={b}
               type="button"
               onClick={() => setBatch(b)}
-              className={`min-h-[44px] rounded-lg border px-4 text-xs font-semibold transition-colors ${
+              className={`min-h-[44px] min-w-[44px] rounded-lg border px-4 text-xs font-semibold transition-colors ${
                 batch === b
                   ? "border-neon/60 bg-neon/15 text-neon"
                   : "border-border bg-card text-muted-foreground hover:text-foreground"

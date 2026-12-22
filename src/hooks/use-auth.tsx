@@ -12,10 +12,8 @@ export type AuthSession = Session | PreviewSession;
 
 export function useAuth() {
   const configured = isSupabaseConfigured();
-  const [session, setSession] = useState<AuthSession | null>(() =>
-    configured ? null : getPreviewSession(),
-  );
-  const [loading, setLoading] = useState<boolean>(() => configured);
+  const [session, setSession] = useState<AuthSession | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
     if (configured) {

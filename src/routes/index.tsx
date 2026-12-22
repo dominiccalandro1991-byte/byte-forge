@@ -54,7 +54,7 @@ function Landing() {
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-background bg-grid pb-[env(safe-area-inset-bottom)]">
       {/* Nav */}
-      <header className="sticky top-0 z-50 border-b border-border/60 bg-background/70 backdrop-blur-xl">
+      <header className="sticky top-0 z-50 border-b border-border/60 bg-background/70 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-4">
           <Link to="/" className="flex min-h-[44px] items-center gap-2">
             <Cpu className="h-6 w-6 shrink-0 text-neon" />
@@ -183,7 +183,7 @@ function Landing() {
       </section>
 
       {/* Footer */}
-      <footer className="border-t border-border/60 py-10 text-center text-sm text-muted-foreground">
+      <footer className="border-t border-border/60 py-10 pb-[calc(2.5rem+env(safe-area-inset-bottom))] text-center text-sm text-muted-foreground">
         <div className="flex items-center justify-center gap-2">
           <Cpu className="h-4 w-4 text-neon" />
           <span className="font-display font-semibold">EngineCore</span>

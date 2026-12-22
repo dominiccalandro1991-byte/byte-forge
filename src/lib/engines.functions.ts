@@ -2,7 +2,57 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { ENGINE_MAP, TOKEN_PACKS } from "./engines";
-import { estimateValueSaved, type EngineResult } from "./engine-compute";
+import { estimateValueSaved, type EngineOutputValue, type EngineResult } from "./engine-compute";
+import { parseSavingsSummary } from "./savings-summary";
+
+const MAX_SCHEDULES_PER_USER = 10;
+const MAX_RESULT_JSON_BYTES = 180_000;
+const MAX_RESULT_DEPTH = 10;
+const MAX_RESULT_NODES = 5_000;
+
+function isBoundedJsonValue(value: unknown): boolean {
+  let nodes = 0;
+  const walk = (v: unknown, depth: number): boolean => {
+    if (depth > MAX_RESULT_DEPTH) return false;
+    nodes++;
+    if (nodes > MAX_RESULT_NODES) return false;
+    if (v === null || typeof v === "boolean" || typeof v === "string") return true;
+    if (typeof v === "number") return Number.isFinite(v);
+    if (Array.isArray(v)) {
+      return v.every((item) => walk(item, depth + 1));
+    }
+    if (typeof v === "object") {
+      const entries = Object.entries(v as Record<string, unknown>);
+      return entries.every(([k, val]) => k.length <= 200 && walk(val, depth + 1));
+    }
+    return false;
+  };
+  if (!walk(value, 0)) return false;
+  try {
+    return JSON.stringify(value).length <= MAX_RESULT_JSON_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+const ValueSavedSchema = z
+  .object({
+    manualHoursSaved: z.number().finite().min(0).max(10_000),
+    apiDollarsSaved: z.number().finite().min(0).max(100_000),
+    methodology: z.string().max(500),
+  })
+  .strict();
+
+const ClientEngineResultSchema = z
+  .object({
+    status: z.enum(["pass", "fail", "info"]),
+    summary: z.string().max(1_000),
+    output: z.custom<EngineOutputValue>(isBoundedJsonValue, {
+      message: "Result output exceeds structural or size bounds",
+    }),
+    valueSaved: ValueSavedSchema.optional(),
+  })
+  .strict();
 
 export const getAccountOverview = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
@@ -53,7 +103,7 @@ export const getAccountOverview = createServerFn({ method: "GET" })
     }
 
     const { supabase, userId } = context;
-    const [profileRes, balanceRes, txRes, runsRes, allSavingsRes, ordersRes, scheduledRes] =
+    const [profileRes, balanceRes, txRes, runsRes, savingsRpcRes, ordersRes, scheduledRes] =
       await Promise.all([
         supabase
           .from("profiles")
@@ -75,10 +125,7 @@ export const getAccountOverview = createServerFn({ method: "GET" })
           .eq("user_id", userId)
           .order("created_at", { ascending: false })
           .limit(15),
-        supabase
-          .from("engine_runs")
-          .select("manual_hours_saved, api_dollars_saved")
-          .eq("user_id", userId),
+        supabase.rpc("get_user_savings_summary"),
         supabase
           .from("orders")
           .select("id, pack_id, tokens, amount_cents, status, created_at")
@@ -94,13 +141,15 @@ export const getAccountOverview = createServerFn({ method: "GET" })
           .order("created_at", { ascending: false }),
       ]);
 
-    const savingsRows = allSavingsRes.data ?? [];
-    const totalManualHoursSaved = Number(
-      savingsRows.reduce((sum, r) => sum + Number(r.manual_hours_saved || 0), 0).toFixed(2),
-    );
-    const totalApiDollarsSaved = Number(
-      savingsRows.reduce((sum, r) => sum + Number(r.api_dollars_saved || 0), 0).toFixed(2),
-    );
+    if (savingsRpcRes.error) {
+      console.error("[byte-forge] get_user_savings_summary RPC failed", {
+        code: savingsRpcRes.error.code,
+        message: savingsRpcRes.error.message,
+      });
+      throw new Error("Unable to load account savings summary.");
+    }
+
+    const savings = parseSavingsSummary(savingsRpcRes.data);
 
     return {
       isSyntheticDemo: false,
@@ -118,17 +167,18 @@ export const getAccountOverview = createServerFn({ method: "GET" })
             ? (s.params as Record<string, string>)
             : {},
       })),
-      savings: {
-        totalManualHoursSaved,
-        totalApiDollarsSaved,
-        totalRuns: savingsRows.length,
-      },
+      savings,
     };
   });
 
 export const getEngineHistory = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ engineId: z.string() }).parse(d))
+  .inputValidator((d) =>
+    z
+      .object({ engineId: z.string().max(100) })
+      .strict()
+      .parse(d),
+  )
   .handler(async ({ context, data }) => {
     const server = await import("./byte-forge.server");
     const { previewSandbox } = await import("./preview-sandbox");
@@ -177,7 +227,14 @@ export const getEngineHistory = createServerFn({ method: "POST" })
 export const recordClientRun = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d) =>
-    z.object({ engineId: z.string(), input: z.string().max(200000), result: z.unknown() }).parse(d),
+    z
+      .object({
+        engineId: z.string().max(100),
+        input: z.string().max(200_000),
+        result: ClientEngineResultSchema,
+      })
+      .strict()
+      .parse(d),
   )
   .handler(async ({ context, data }) => {
     const engine = ENGINE_MAP.get(data.engineId);
@@ -186,14 +243,14 @@ export const recordClientRun = createServerFn({ method: "POST" })
     const server = await import("./byte-forge.server");
     const balance = await server.spendUserTokens(context, engine.id, engine.tokenCost);
 
-    const parsedResult = (data.result ?? {
-      status: "info",
-      summary: "Completed",
-      output: {},
-    }) as EngineResult;
-    const valueSaved =
-      parsedResult.valueSaved ?? estimateValueSaved(engine.id, data.input, parsedResult);
-    const enriched: EngineResult = { ...parsedResult, valueSaved };
+    const base: Omit<EngineResult, "valueSaved"> = {
+      status: data.result.status,
+      summary: data.result.summary,
+      output: data.result.output,
+    };
+    // Always compute savings server-side so client payloads cannot forge metrics.
+    const valueSaved = estimateValueSaved(engine.id, data.input, base);
+    const enriched: EngineResult = { ...base, valueSaved };
 
     try {
       await server.recordEngineRunRow(context, {
@@ -213,9 +270,19 @@ export const recordClientRun = createServerFn({ method: "POST" })
 export const runEngine = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator((d) =>
-    z.object({ engineId: z.string(), prompt: z.string().min(1).max(100000) }).parse(d),
+    z
+      .object({ engineId: z.string().max(100), prompt: z.string().min(1).max(100_000) })
+      .strict()
+      .parse(d),
   )
   .handler(async ({ context, data }) => {
+    const { checkRateLimit } = await import("./rate-limit");
+    const rl = checkRateLimit(`run_engine:${context.userId}`, 20, 60_000);
+    if (!rl.ok) {
+      throw new Error(
+        `Too many engine runs. Please wait ${rl.retryAfterSec}s before trying again.`,
+      );
+    }
     const server = await import("./byte-forge.server");
     return server.executeServerOrAiEngine(context, data.engineId, data.prompt);
   });
@@ -226,11 +293,12 @@ export const createScheduledRun = createServerFn({ method: "POST" })
   .inputValidator((d) =>
     z
       .object({
-        engineId: z.string(),
+        engineId: z.string().max(100),
         frequency: z.enum(["daily", "weekly"]),
-        prompt: z.string().max(50000).default(""),
-        params: z.record(z.string(), z.string()).default({}),
+        prompt: z.string().max(50_000).default(""),
+        params: z.record(z.string().max(64), z.string().max(500)).default({}),
       })
+      .strict()
       .parse(d),
   )
   .handler(async ({ context, data }) => {
@@ -252,6 +320,14 @@ export const createScheduledRun = createServerFn({ method: "POST" })
 
     if (context.isSyntheticDemo || !context.supabase) {
       const { previewSandbox } = await import("./preview-sandbox");
+      const activeCount = [...previewSandbox.scheduledRuns.values()].filter(
+        (s) => s.user_id === context.userId && s.enabled,
+      ).length;
+      if (activeCount >= MAX_SCHEDULES_PER_USER) {
+        throw new Error(
+          `Schedule limit reached (max ${MAX_SCHEDULES_PER_USER} active schedules per account).`,
+        );
+      }
       const row = previewSandbox.createScheduledRun(
         context.userId,
         engine.id,
@@ -260,6 +336,24 @@ export const createScheduledRun = createServerFn({ method: "POST" })
         data.params,
       );
       return { schedule: row };
+    }
+
+    const { count: activeCount, error: countError } = await context.supabase
+      .from("scheduled_runs")
+      .select("id", { count: "exact", head: true })
+      .eq("user_id", context.userId)
+      .eq("enabled", true);
+    if (countError) {
+      console.error("[byte-forge] scheduled_runs count failed", {
+        code: countError.code,
+        message: countError.message,
+      });
+      throw new Error("Unable to verify schedule limit right now.");
+    }
+    if ((activeCount ?? 0) >= MAX_SCHEDULES_PER_USER) {
+      throw new Error(
+        `Schedule limit reached (max ${MAX_SCHEDULES_PER_USER} active schedules per account).`,
+      );
     }
 
     const { computeNextRunAt } = await import("./preview-sandbox");
@@ -281,13 +375,24 @@ export const createScheduledRun = createServerFn({ method: "POST" })
       )
       .single();
 
-    if (error) throw new Error(error.message);
+    if (error) {
+      console.error("[byte-forge] scheduled_runs insert failed", {
+        code: error.code,
+        message: error.message,
+      });
+      throw new Error("Unable to create scheduled run.");
+    }
     return { schedule: inserted };
   });
 
 export const toggleScheduledRun = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ id: z.string(), enabled: z.boolean() }).parse(d))
+  .inputValidator((d) =>
+    z
+      .object({ id: z.string().max(128), enabled: z.boolean() })
+      .strict()
+      .parse(d),
+  )
   .handler(async ({ context, data }) => {
     if (context.isSyntheticDemo || !context.supabase) {
       const { previewSandbox } = await import("./preview-sandbox");
@@ -303,13 +408,24 @@ export const toggleScheduledRun = createServerFn({ method: "POST" })
       .update({ enabled: data.enabled, updated_at: new Date().toISOString() })
       .eq("id", data.id)
       .eq("user_id", context.userId);
-    if (error) throw new Error(error.message);
+    if (error) {
+      console.error("[byte-forge] scheduled_runs toggle failed", {
+        code: error.code,
+        message: error.message,
+      });
+      throw new Error("Unable to update scheduled run.");
+    }
     return { ok: true };
   });
 
 export const deleteScheduledRun = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ id: z.string() }).parse(d))
+  .inputValidator((d) =>
+    z
+      .object({ id: z.string().max(128) })
+      .strict()
+      .parse(d),
+  )
   .handler(async ({ context, data }) => {
     if (context.isSyntheticDemo || !context.supabase) {
       const { previewSandbox } = await import("./preview-sandbox");
@@ -324,13 +440,24 @@ export const deleteScheduledRun = createServerFn({ method: "POST" })
       .delete()
       .eq("id", data.id)
       .eq("user_id", context.userId);
-    if (error) throw new Error(error.message);
+    if (error) {
+      console.error("[byte-forge] scheduled_runs delete failed", {
+        code: error.code,
+        message: error.message,
+      });
+      throw new Error("Unable to delete scheduled run.");
+    }
     return { ok: true };
   });
 
 export const triggerScheduledRunNow = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ id: z.string() }).parse(d))
+  .inputValidator((d) =>
+    z
+      .object({ id: z.string().max(128) })
+      .strict()
+      .parse(d),
+  )
   .handler(async ({ context, data }) => {
     const server = await import("./byte-forge.server");
     if (context.isSyntheticDemo || !context.supabase) {

@@ -39,7 +39,7 @@ function TokensPage() {
   const [checkoutBanner, setCheckoutBanner] = useState<"success" | "canceled" | null>(null);
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
 
-  const { data, refetch } = useQuery({
+  const { data } = useQuery({
     queryKey: ["overview", session?.user.id],
     queryFn: () => fetchOverview(),
     enabled: !!session,
@@ -55,10 +55,10 @@ function TokensPage() {
     if (status === "success" || status === "canceled") {
       setCheckoutBanner(status);
       if (status === "success") {
-        refetch();
+        void queryClient.invalidateQueries({ queryKey: ["overview"] });
       }
     }
-  }, [refetch]);
+  }, [queryClient]);
 
   async function getAccessToken(): Promise<string | null> {
     if (isPreviewMode) {
@@ -98,8 +98,17 @@ function TokensPage() {
       }
 
       if (payload.mode === "stripe" && payload.url) {
-        setCheckoutUrl(payload.url);
-        window.location.assign(payload.url);
+        let parsedCheckout: URL;
+        try {
+          parsedCheckout = new URL(payload.url);
+        } catch {
+          throw new Error("Invalid checkout URL returned by server.");
+        }
+        if (parsedCheckout.protocol !== "https:") {
+          throw new Error("Checkout URL must use HTTPS.");
+        }
+        setCheckoutUrl(parsedCheckout.toString());
+        window.location.assign(parsedCheckout.toString());
         return;
       }
 
@@ -107,7 +116,7 @@ function TokensPage() {
         toast.success(
           `Preview Mode: ${payload.tokens.toLocaleString()} tokens added (no real charge).`,
         );
-        await Promise.all([refetch(), queryClient.invalidateQueries({ queryKey: ["overview"] })]);
+        await queryClient.invalidateQueries({ queryKey: ["overview"] });
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Purchase failed");
@@ -126,7 +135,7 @@ function TokensPage() {
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-background bg-grid pb-[env(safe-area-inset-bottom)]">
-      <header className="sticky top-0 z-50 border-b border-border/60 bg-background/70 backdrop-blur-xl">
+      <header className="sticky top-0 z-50 border-b border-border/60 bg-background/70 pt-[env(safe-area-inset-top)] backdrop-blur-xl">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 px-4 py-3 sm:px-6 sm:py-4">
           <Link
             to="/dashboard"
@@ -164,10 +173,11 @@ function TokensPage() {
             Checkout canceled — no charges were made.
           </div>
         )}
-        {checkoutUrl && (
+        {checkoutUrl && checkoutUrl.startsWith("https://") && (
           <div className="mx-auto mt-6 max-w-xl rounded-xl border border-neon/40 bg-card p-4 text-center text-sm">
             <a
               href={checkoutUrl}
+              rel="noopener noreferrer"
               className="inline-flex min-h-[44px] items-center gap-2 font-semibold text-neon underline"
             >
               Continue to Stripe Checkout <ExternalLink className="h-4 w-4" />

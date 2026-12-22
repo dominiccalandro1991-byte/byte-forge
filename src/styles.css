@@ -73,10 +73,10 @@
   --secondary: oklch(0.22 0.03 270);
   --secondary-foreground: oklch(0.96 0.01 260);
   --muted: oklch(0.22 0.03 270);
-  --muted-foreground: oklch(0.68 0.03 265);
+  --muted-foreground: oklch(0.73 0.025 265);
   --accent: oklch(0.72 0.12 150);
-  --accent-foreground: oklch(0.97 0.01 300);
-  --destructive: oklch(0.65 0.2 25);
+  --accent-foreground: oklch(0.14 0.03 270);
+  --destructive: oklch(0.68 0.2 25);
   --destructive-foreground: oklch(0.97 0.01 25);
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 14%);
@@ -96,8 +96,8 @@
   --sidebar-ring: oklch(0.85 0.18 195);
   --neon: oklch(0.85 0.18 195);
   --neon-foreground: oklch(0.14 0.03 270);
-  --volt: oklch(0.72 0.12 150);
-  --volt-foreground: oklch(0.97 0.01 300);
+  --volt: oklch(0.74 0.13 150);
+  --volt-foreground: oklch(0.14 0.03 270);
   --ember: oklch(0.78 0.17 70);
   --ember-foreground: oklch(0.16 0.03 70);
   --glass: oklch(1 0 0 / 4%);
@@ -115,10 +115,10 @@
   --secondary: oklch(0.22 0.03 270);
   --secondary-foreground: oklch(0.96 0.01 260);
   --muted: oklch(0.22 0.03 270);
-  --muted-foreground: oklch(0.68 0.03 265);
+  --muted-foreground: oklch(0.73 0.025 265);
   --accent: oklch(0.72 0.12 150);
-  --accent-foreground: oklch(0.97 0.01 300);
-  --destructive: oklch(0.65 0.2 25);
+  --accent-foreground: oklch(0.14 0.03 270);
+  --destructive: oklch(0.68 0.2 25);
   --destructive-foreground: oklch(0.97 0.01 25);
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 14%);
@@ -138,8 +138,8 @@
   --sidebar-ring: oklch(0.85 0.18 195);
   --neon: oklch(0.85 0.18 195);
   --neon-foreground: oklch(0.14 0.03 270);
-  --volt: oklch(0.72 0.12 150);
-  --volt-foreground: oklch(0.97 0.01 300);
+  --volt: oklch(0.74 0.13 150);
+  --volt-foreground: oklch(0.14 0.03 270);
   --ember: oklch(0.78 0.17 70);
   --ember-foreground: oklch(0.16 0.03 70);
   --glass: oklch(1 0 0 / 4%);
@@ -184,4 +184,23 @@
     linear-gradient(to right, oklch(1 0 0 / 4%) 1px, transparent 1px),
     linear-gradient(to bottom, oklch(1 0 0 / 4%) 1px, transparent 1px);
   background-size: 44px 44px;
+}
+
+@media (max-width: 767px) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

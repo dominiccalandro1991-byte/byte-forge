@@ -1,18 +1,10 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { diffLines } from "diff";
 import { Clock, DollarSign } from "lucide-react";
-import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  ReferenceDot,
-} from "recharts";
 import type { EngineResult } from "@/lib/engine-compute";
 import { Input } from "@/components/ui/input";
+
+const LazySeriesChart = lazy(() => import("./series-chart"));
 
 function Tree({
   value,
@@ -32,7 +24,7 @@ function Tree({
     );
   return (
     <details open={depth < 1} className="border-l border-border pl-3">
-      <summary className="cursor-pointer py-1 font-mono text-xs text-neon">
+      <summary className="flex min-h-[44px] cursor-pointer items-center py-1 font-mono text-xs text-neon">
         {label} ·{" "}
         {Array.isArray(value) ? `${value.length} items` : `${Object.keys(value).length} fields`}
       </summary>
@@ -57,8 +49,11 @@ export function ResultView({
   const [filter, setFilter] = useState("");
   const output = result.output;
   const text =
-    output && typeof output === "object" && "text" in output && typeof output.text === "string"
-      ? output.text
+    output &&
+    typeof output === "object" &&
+    "text" in output &&
+    typeof (output as { text?: unknown }).text === "string"
+      ? (output as { text: string }).text
       : null;
   const indexed = engineId === "heuristic-indexer";
   const series = result.series;
@@ -98,45 +93,16 @@ export function ResultView({
       )}
 
       {series && (
-        <div
-          className="h-64 w-full min-w-0"
-          aria-label={`${series.label} chart, ${series.flagged.length} flagged points`}
+        <Suspense
+          fallback={
+            <div
+              className="h-64 w-full animate-pulse rounded-lg border border-border bg-card/50"
+              aria-label="Loading chart"
+            />
+          }
         >
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={series.values.map((value, index) => ({ value, index }))}>
-              <CartesianGrid stroke="var(--border)" />
-              <XAxis dataKey="index" stroke="var(--muted-foreground)" />
-              <YAxis stroke="var(--muted-foreground)" />
-              <Tooltip
-                contentStyle={{
-                  background: "var(--popover)",
-                  borderColor: "var(--border)",
-                  color: "var(--foreground)",
-                }}
-              />
-              <Line
-                type="linear"
-                dataKey="value"
-                stroke="var(--neon)"
-                dot={false}
-                isAnimationActive={false}
-              />
-              {series.flagged.map((index) => {
-                const value = series.values[index];
-                return value === undefined ? null : (
-                  <ReferenceDot
-                    key={index}
-                    x={index}
-                    y={value}
-                    r={4}
-                    fill="var(--destructive)"
-                    stroke="var(--destructive)"
-                  />
-                );
-              })}
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
+          <LazySeriesChart series={series} />
+        </Suspense>
       )}
       {engineId === "refactoring-engine" && text ? (
         <div className="overflow-x-auto border border-border font-mono text-xs">
@@ -159,6 +125,7 @@ export function ResultView({
               placeholder="Filter index…"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
+              className="min-h-[44px] text-base sm:text-sm"
             />
           )}
           {indexed && output && typeof output === "object" ? (

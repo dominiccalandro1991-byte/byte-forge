@@ -30,6 +30,14 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
   };
 }
 
+export class ServiceUnavailableError extends Error {
+  readonly status = 503;
+  constructor(message: string) {
+    super(message);
+    this.name = "ServiceUnavailableError";
+  }
+}
+
 export interface AuthContext {
   supabase: SupabaseClient<Database> | null;
   userId: string;
@@ -93,8 +101,12 @@ export async function authenticateRequest(request: Request | undefined): Promise
     };
   }
 
-  // Unconfigured preview fallback: only accepts HMAC-signed server preview tokens
-  const preview = verifyPreviewToken(token);
+  if (process.env["NODE_ENV"] === "production") {
+    throw new ServiceUnavailableError("Authentication service is not configured");
+  }
+
+  // Non-production preview fallback: only accepts HMAC-SHA256 signed server preview tokens
+  const preview = await verifyPreviewToken(token);
   if (!preview) {
     throw new Error("Unauthorized: Invalid preview session token");
   }
